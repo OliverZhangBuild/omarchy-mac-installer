@@ -2668,5 +2668,210 @@
         )
       )
     }
+
+    func testBundledPythonDynamicLibraryEnvironmentCoversFrameworkSymlinksAndRejectsEscapes() throws
+    {
+      let root = try makePrivateDir("bundled-py-env")
+      let fm = FileManager.default
+
+      // 1. System / non-framework Python returns empty env.
+      XCTAssertEqual(
+        PythonOfflineFirmwareParserAdapter.bundledPythonDynamicLibraryEnvironment(
+          for: URL(fileURLWithPath: "/usr/bin/python3")
+        ),
+        [:]
+      )
+
+      // 2. Relocatable bundle layout:
+      //    <root>/Frameworks/Python.framework/Versions/3.13/{bin/python3.13,lib}
+      //    <root>/Frameworks/Python.framework/Versions/Current -> 3.13
+      //    <root>/bin/python3 -> ../Frameworks/Python.framework/Versions/Current/bin/python3.13
+      let frameworks = root.appendingPathComponent("Frameworks", isDirectory: true)
+      let versionDir = frameworks.appendingPathComponent(
+        "Python.framework/Versions/3.13", isDirectory: true)
+      let binDir = versionDir.appendingPathComponent("bin", isDirectory: true)
+      let libDir = versionDir.appendingPathComponent("lib", isDirectory: true)
+      try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+      try fm.createDirectory(at: libDir, withIntermediateDirectories: true)
+      let pythonBin = binDir.appendingPathComponent("python3.13", isDirectory: false)
+      try Data("#!/bin/sh\n".utf8).write(to: pythonBin)
+      let currentLink = frameworks.appendingPathComponent(
+        "Python.framework/Versions/Current", isDirectory: true)
+      try fm.createSymbolicLink(atPath: currentLink.path, withDestinationPath: "3.13")
+      let wrapperBinDir = root.appendingPathComponent("bin", isDirectory: true)
+      try fm.createDirectory(at: wrapperBinDir, withIntermediateDirectories: true)
+      let wrapperPy = wrapperBinDir.appendingPathComponent("python3", isDirectory: false)
+      try fm.createSymbolicLink(
+        atPath: wrapperPy.path,
+        withDestinationPath: "../Frameworks/Python.framework/Versions/Current/bin/python3.13"
+      )
+
+      let expectedFrameworks = frameworks.resolvingSymlinksInPath().standardizedFileURL.path
+      let expectedLib = libDir.resolvingSymlinksInPath().standardizedFileURL.path
+      XCTAssertEqual(
+        PythonOfflineFirmwareParserAdapter.bundledPythonDynamicLibraryEnvironment(for: pythonBin),
+        [
+          "DYLD_FRAMEWORK_PATH": expectedFrameworks,
+          "DYLD_LIBRARY_PATH": expectedLib,
+        ]
+      )
+      XCTAssertEqual(
+        PythonOfflineFirmwareParserAdapter.bundledPythonDynamicLibraryEnvironment(for: wrapperPy),
+        [
+          "DYLD_FRAMEWORK_PATH": expectedFrameworks,
+          "DYLD_LIBRARY_PATH": expectedLib,
+        ]
+      )
+
+      // 3. Symlink-escaping `lib` is ignored while DYLD_FRAMEWORK_PATH stays set.
+      let outsideLib = try makePrivateDir("outside-lib")
+      try fm.removeItem(at: libDir)
+      try fm.createSymbolicLink(at: libDir, withDestinationURL: outsideLib)
+      XCTAssertEqual(
+        PythonOfflineFirmwareParserAdapter.bundledPythonDynamicLibraryEnvironment(for: pythonBin),
+        ["DYLD_FRAMEWORK_PATH": expectedFrameworks]
+      )
+
+      // 4. Missing `lib` sets DYLD_FRAMEWORK_PATH only.
+      try fm.removeItem(at: libDir)
+      XCTAssertEqual(
+        PythonOfflineFirmwareParserAdapter.bundledPythonDynamicLibraryEnvironment(for: pythonBin),
+        ["DYLD_FRAMEWORK_PATH": expectedFrameworks]
+      )
+
+      // 5. Colon-containing directory paths are rejected because dyld splits on ':'.
+      let colonRoot = root.appendingPathComponent("a:b", isDirectory: true)
+      let colonBinDir = colonRoot.appendingPathComponent(
+        "Frameworks/Python.framework/Versions/3.13/bin", isDirectory: true)
+      try fm.createDirectory(at: colonBinDir, withIntermediateDirectories: true)
+      let colonPy = colonBinDir.appendingPathComponent("python3.13", isDirectory: false)
+      try Data("#!/bin/sh\n".utf8).write(to: colonPy)
+      XCTAssertEqual(
+        PythonOfflineFirmwareParserAdapter.bundledPythonDynamicLibraryEnvironment(for: colonPy),
+        [:]
+      )
+    }
+
+    func testWiFiAliasMetadataValidationAndBounds() throws {
+      let host = FirmwareHostMetadata(
+        deviceClass: "j604ap",
+        deviceIdentifier: "apple,j604",
+        chipID: "0x8132",
+        macOSVersion: "27.2",
+        sfrVersion: "26.6.83.0.0,0",
+        requiredPeripherals: [.wifi]
+      )
+      let digest = String(repeating: "a", count: 64)
+      let regFile = FirmwareCapturedFile(
+        relativePath: "installed_system_wifi/C-4388__s-C2/guam.trx",
+        sizeBytes: 128,
+        sha256: digest,
+        category: .installedSystemWiFi
+      )
+
+      // Valid single-hop and chained aliases round-trip cleanly; empty wifi_aliases is omitted.
+      let validManifest = FirmwareAcquisitionManifest(
+        host: host,
+        installedSystemWiFi: InstalledSystemWiFiCaptureSection(
+          sourceVolumeReadOnly: true,
+          files: [regFile],
+          wifiAliases: [
+            "C-4388__s-C2/hostomel.trx": "guam.trx",
+            "C-4388__s-C2/mriya.trx": "hostomel.trx",
+          ]
+        )
+      )
+      XCTAssertNoThrow(try validManifest.validateStructure())
+      let encodedValid = try validManifest.canonicalJSONData()
+      let decodedValid = try JSONDecoder().decode(
+        FirmwareAcquisitionManifest.self, from: encodedValid
+      )
+      XCTAssertEqual(
+        decodedValid.installedSystemWiFi.wifiAliases,
+        validManifest.installedSystemWiFi.wifiAliases
+      )
+
+      let emptyManifest = FirmwareAcquisitionManifest(host: host)
+      let emptyJSON = String(decoding: try emptyManifest.canonicalJSONData(), as: UTF8.self)
+      XCTAssertFalse(emptyJSON.contains("wifi_aliases"))
+
+      // Explicit null wifi_aliases is rejected.
+      let nullJSON = emptyJSON.replacingOccurrences(
+        of: "\"source_volume_read_only\" : false",
+        with: "\"source_volume_read_only\" : false,\n    \"wifi_aliases\" : null"
+      )
+      XCTAssertThrowsError(
+        try JSONDecoder().decode(FirmwareAcquisitionManifest.self, from: Data(nullJSON.utf8))
+      )
+
+      // Non-read-only system Wi-Fi with aliases only is rejected.
+      let nonRO = FirmwareAcquisitionManifest(
+        host: host,
+        installedSystemWiFi: InstalledSystemWiFiCaptureSection(
+          sourceVolumeReadOnly: false,
+          files: [],
+          wifiAliases: ["C-4388__s-C2/hostomel.trx": "guam.trx"]
+        )
+      )
+      XCTAssertThrowsError(try nonRO.validateStructure()) {
+        XCTAssertEqual($0 as? FirmwareAcquisitionManifestError, .nonReadOnlySystemWiFiSource)
+      }
+
+      // Exactly 16 hops is accepted; 17 hops is rejected.
+      let sixteenHops = Dictionary(
+        uniqueKeysWithValues: (0..<16).map { i in
+          ("C-4388__s-C2/h\(i).trx", "h\(i + 1).trx")
+        }
+      )
+      let validSixteen = FirmwareAcquisitionManifest(
+        host: host,
+        installedSystemWiFi: InstalledSystemWiFiCaptureSection(
+          sourceVolumeReadOnly: true,
+          files: [regFile],
+          wifiAliases: sixteenHops
+        )
+      )
+      XCTAssertNoThrow(try validSixteen.validateStructure())
+
+      // Invalid alias cases: escape, absolute target, regular collision, case collision, cycle, >16 hops.
+      let invalidCases: [(String, [String: String])] = [
+        ("escape", ["C-4388__s-C2/a.trx": "../../etc/passwd"]),
+        ("absolute", ["C-4388__s-C2/a.trx": "/etc/passwd"]),
+        ("regular-collision", ["C-4388__s-C2/guam.trx": "other.trx"]),
+        ("case-collision", ["C-4388__s-C2/GUAM.trx": "other.trx"]),
+        ("cycle", ["C-4388__s-C2/a.trx": "b.trx", "C-4388__s-C2/b.trx": "a.trx"]),
+        (
+          "dup-alias-case",
+          ["C-4388__s-C2/alt.trx": "guam.trx", "C-4388__s-C2/ALT.trx": "guam.trx"]
+        ),
+        (
+          "over-16-hops",
+          Dictionary(
+            uniqueKeysWithValues: (0..<17).map { i in
+              ("C-4388__s-C2/h\(i).trx", "h\(i + 1).trx")
+            }
+          )
+        ),
+      ]
+      for (label, aliases) in invalidCases {
+        let m = FirmwareAcquisitionManifest(
+          host: host,
+          installedSystemWiFi: InstalledSystemWiFiCaptureSection(
+            sourceVolumeReadOnly: true,
+            files: [regFile],
+            wifiAliases: aliases
+          )
+        )
+        XCTAssertThrowsError(try m.validateStructure(), "expected rejection for \(label)")
+      }
+
+      // Alias count limit enforced.
+      let tinyLimits = FirmwareCaptureLimits(maxWiFiAliasCount: 1)
+      XCTAssertThrowsError(try validManifest.validateStructure(limits: tinyLimits)) { error in
+        guard case .wifiAliasCountExceeded = error as? FirmwareAcquisitionManifestError else {
+          return XCTFail("expected wifiAliasCountExceeded, got \(error)")
+        }
+      }
+    }
   }
 #endif

@@ -59,8 +59,8 @@
       "Your files are exported in Omarchy. Shut Omarchy down to save the export on this Mac, then install with it."
     public static let trialMigrationPublishing = "Shutting down Omarchy and saving your export…"
     public static let trialMigrationNone =
-      "Export your files first. Start Omarchy, choose Setup → Move to Native Install in the Omarchy menu and pick a transfer passphrase. Then shut Omarchy down and choose Migrate to Native again."
-    public static let trialMigrationNoneRunning =
+      "No export was found. You can install without migrating and keep your files in the virtual machine."
+    public static let trialMigrationCanExport =
       "Export your files first. In Omarchy, choose Setup → Move to Native Install in the Omarchy menu and pick a transfer passphrase. When it says the export is ready, choose Migrate to Native again."
     public static let trialInstallWithExport = "Install with These Files"
     public static let trialShutDownToPublish = "Shut Down Omarchy"
@@ -160,15 +160,19 @@
       } else {
         line = failure.headline
       }
+      var detail = [failure.plainDetail, failure.remedy].compactMap { $0 }.joined(separator: " ")
+      let technical = failure.technicalDetail.flatMap { $0.isEmpty ? nil : $0 }
+      if let technical, !detail.contains(technical) {
+        detail += "\n\n" + technical
+      }
       return TrialInstallReason(
         line: line, headline: failure.headline,
-        detail: [failure.plainDetail, failure.remedy].compactMap { $0 }.joined(separator: " "),
-        canCheckAgain: true)
+        detail: detail, technicalDetail: technical, canCheckAgain: true)
     }
 
     public static let trialInstalledReason = TrialInstallReason(
       line: trialInstalledLine, headline: existingInstallHeadline, detail: trialInstalledDetail,
-      canCheckAgain: false)
+      technicalDetail: nil, canCheckAgain: false)
 
     private static func firstSentence(_ text: String) -> String {
       guard let end = text.range(of: ". ") else { return text }

@@ -397,7 +397,7 @@ class ChannelBuildDirectoryTest(unittest.TestCase):
         self.build()
         metadata = json.loads((self.out / "installer_data.json").read_text())
         engine = json.loads((ROOT.parent / "Engine/installer_data.json").read_text())
-        # A public image adds only the native Recovery and native import
+        # A public edge image adds the native Recovery and native import
         # declarations to the engine's template.
         engine["os_list"][0].update(package=NAME, supported_fw=["13.5", "14.8.3", "26.5.1", "26.6.2"],
                                     recovery_gui="omarchy-native-v1",

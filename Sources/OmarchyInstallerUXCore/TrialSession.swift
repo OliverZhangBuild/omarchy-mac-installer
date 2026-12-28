@@ -21,6 +21,8 @@
     func shutDown()
     /// Moves the VM in the default folder to the Trash.
     func deleteVM() throws
+    /// The run configuration and the selected kit both allow exports.
+    var offersNativeExports: Bool { get }
     /// A finished export waits in the VM's outbox, published when it stops.
     func hasExportInOutbox() -> Bool
     /// The kit's bridged-networking daemon, which this app registers as itself.
@@ -163,7 +165,8 @@
 
   extension InstallerSession {
     public var trialInstallStatus: TrialInstallStatus {
-      TrialInstallStatus(
+      if relaunchResizeWork != nil { return .installerPage }
+      return TrialInstallStatus(
         phase, isBusy: isBusy,
         pendingRecovery: recoveryAccount?.target != nil
           && (!recoveryAccountDeferred || showsRecoveryAccountSetup))
@@ -176,6 +179,7 @@
     public let line: String
     public let headline: String
     public let detail: String
+    public let technicalDetail: String?
     public let canCheckAgain: Bool
   }
 
@@ -255,7 +259,9 @@
     private var vmBytesRefresh: Task<Void, Never>?
     /// Migrate to Native's sheet, which brings an export of the VM's home
     /// into the install.
-    public private(set) var showsMigrationNotice = false
+    public var showsMigrationNotice: Bool { migrationRequest != nil }
+    /// A new sheet or a VM exit needs a fresh look at published exports.
+    public private(set) var migrationRequest: UUID?
     /// Omarchy holds a finished export that its shutdown publishes.
     public private(set) var exportWaitsInOutbox = false
     /// The space last read, for the landing page.
@@ -281,6 +287,11 @@
       }
     }
 
+    public var offersNativeExports: Bool {
+      guard case .running = phase else { return false }
+      return environment.offersNativeExports
+    }
+
     /// Shut Down in the menu, while Omarchy starts or runs.
     public var canShutDown: Bool {
       switch phase {
@@ -291,7 +302,7 @@
 
     public var canStart: Bool {
       guard case .ready(let space, _) = phase else { return false }
-      return space.isEnough
+      return space.isEnough && !bridgedNetworkChanging
     }
 
     public var startTitle: String {
@@ -529,19 +540,13 @@
       }
       pendingInstall = install
       exportWaitsInOutbox = isActive && environment.hasExportInOutbox()
-      showsMigrationNotice = true
+      migrationRequest = UUID()
       showsWindow = true
     }
 
-    /// Shut Down Omarchy, while an export waits in the VM: the launcher
-    /// publishes it as Omarchy stops, and `then` runs once it has.
-    public func shutDownToPublishExport(then completion: @escaping () -> Void) {
+    public func shutDownToPublishExport() {
       guard showsMigrationNotice, exportWaitsInOutbox, isActive else { return }
-      shutDown { [weak self] in
-        guard let self else { return }
-        exportWaitsInOutbox = false
-        completion()
-      }
+      shutDown()
     }
 
     /// Install with These Files, or Install Without Migrating: the VM stays
@@ -553,7 +558,7 @@
     }
 
     public func dismissMigrationNotice() {
-      showsMigrationNotice = false
+      migrationRequest = nil
       exportWaitsInOutbox = false
       pendingInstall = nil
     }
@@ -686,6 +691,10 @@
       case .error(let error):
         lastError = error
       case .exited(let status):
+        // The launcher publishes on guest shutdown too. Only an open
+        // sheet should look again, regardless of who requested the stop.
+        exportWaitsInOutbox = false
+        if showsMigrationNotice { migrationRequest = UUID() }
         if let lastError {
           phase = .failed(Self.failure(for: lastError))
         } else if status != 0 && !shutdownRequested {

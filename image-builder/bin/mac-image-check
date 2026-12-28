@@ -152,11 +152,13 @@ def require(condition: bool, message: str) -> None:
         raise CheckError(message)
 
 
-def expected_metadata(package: str, native_recovery: bool = False) -> dict:
+def expected_metadata(package: str, native_recovery: bool = False, lane: str | None = None) -> dict:
     """The one Omarchy target every Mac installs: no board restriction (the
     catalog and the engine refuse the Macs it does not support), and every
-    Mac's OS firmware, of which the engine's per-device table picks each
-    Mac's."""
+    Mac's OS firmware. 27.2 stays held off edge until uboot-aurora carries the
+    M2/M3/M4 27.2 MTP fixes and passes lab verification."""
+    _ = lane
+    supported_fw = ["13.5", "14.8.3", "26.5.1", "26.6.2"]
     return {
         "os_list": [
             {
@@ -183,7 +185,7 @@ def expected_metadata(package: str, native_recovery: bool = False) -> dict:
                     {"image": "boot.img", "name": "Boot", "size": f"{BOOT_SIZE}B", "type": "Linux"},
                     {"expand": True, "image": "root.img", "name": "Root", "size": f"{ROOT_SIZE}B", "type": "Linux"},
                 ],
-                "supported_fw": ["13.5", "14.8.3", "26.5.1", "26.6.2"],
+                "supported_fw": supported_fw,
             }
         ]
     }
@@ -295,7 +297,7 @@ def check_payload(lane: str, package: Path, installer_data: Path, profile: str =
     native_recovery = metadata.get("os_list", [{}])[0].get("recovery_gui") == "omarchy-native-v1"
     require(recovery_digest is None or native_recovery == bool(recovery_digest),
             "Recovery metadata does not match the pinned inputs")
-    require(metadata == expected_metadata(name, native_recovery), f"{installer_data} is not the installer_data for {name}")
+    require(metadata == expected_metadata(name, native_recovery, lane=lane), f"{installer_data} is not the installer_data for {name}")
 
     try:
         archive = zipfile.ZipFile(package)

@@ -88,7 +88,7 @@
     public private(set) var tryExportCheck: TryOmarchyExportCheck = .idle
     private var tryExportDiscoveryRequest = 0
     private var tryExportCheckRequest = 0
-    private var tryExportOfferRequest = 0
+    public private(set) var tryExportOfferRequest: UUID?
     /// The check under way, which a plan waits for.
     private var tryExportCheckTask: Task<Void, Never>?
 
@@ -98,8 +98,8 @@
       return true
     }
 
-    /// Looks again. A chosen export that is gone is dropped; one still there
-    /// keeps its check, since the environment re-reads it before any use.
+    /// Keep the selection only for the same export. If it changes during
+    /// verification, keep the failure visible so the person knows why it stopped.
     public func refreshTryExports() async {
       tryExportDiscoveryRequest += 1
       let request = tryExportDiscoveryRequest
@@ -109,14 +109,16 @@
       tryExports = found
       guard let chosen = chosenTryExportID else { return }
       guard let after = found.exports.first(where: { $0.id == chosen }) else {
-        tryExportCheckRequest += 1
-        environment.cancelTryOmarchyExportCheck()
-        chosenTryExportID = nil
-        tryExportCheck = .idle
+        clearTryExport()
         return
       }
-      if after != before, tryExportCheck == .verified {
-        tryExportCheck = .idle
+      guard after != before else { return }
+      if tryExportCheck == .checking {
+        tryExportCheckRequest += 1
+        environment.cancelTryOmarchyExportCheck()
+        tryExportCheck = .failed(PlainLanguage.tryExportFailure(.changedDuringVerification))
+      } else {
+        clearTryExport()
       }
     }
 
@@ -128,19 +130,30 @@
 
     /// Migrate to Native: looks again, then chooses the newest export and
     /// checks it, every time, since its files may have changed since.
-    public func offerNewestTryExport() async {
-      tryExportOfferRequest += 1
-      let request = tryExportOfferRequest
+    public func offerNewestTryExport(request: UUID = UUID()) async {
+      guard !Task.isCancelled else { return }
+      tryExportOfferRequest = request
+      if chosenTryExportID != nil { clearTryExport() }
+      tryExports = .notChecked
       await refreshTryExports()
-      guard request == tryExportOfferRequest, let newest = tryExports.exports.first else { return }
+      guard !Task.isCancelled, request == tryExportOfferRequest,
+        let newest = tryExports.exports.first
+      else { return }
       await chooseTryExport(newest.id)
     }
 
-    /// Install Without Migrating: drops the chosen export, and an offer still
-    /// looking can't choose one again.
-    public func declineTryExport() async {
-      tryExportOfferRequest += 1
-      await chooseTryExport(nil)
+    /// Dismissal and Install Without Migrating must invalidate the offer
+    /// before the sheet closes, even if discovery or hashing is still running.
+    public func declineTryExport() {
+      tryExportOfferRequest = nil
+      clearTryExport()
+    }
+
+    private func clearTryExport() {
+      tryExportCheckRequest += 1
+      environment.cancelTryOmarchyExportCheck()
+      chosenTryExportID = nil
+      tryExportCheck = .idle
     }
 
     /// Chooses an export (or none) and checks its ciphertext against the
@@ -149,14 +162,12 @@
       guard canChooseTryExport,
         id.map({ id in tryExports.exports.contains(where: { $0.id == id }) }) ?? true
       else { return }
-      tryExportCheckRequest += 1
-      let request = tryExportCheckRequest
       guard let id else {
-        environment.cancelTryOmarchyExportCheck()
-        chosenTryExportID = nil
-        tryExportCheck = .idle
+        declineTryExport()
         return
       }
+      tryExportCheckRequest += 1
+      let request = tryExportCheckRequest
       chosenTryExportID = id
       tryExportCheck = .checking
       let environment = environment
@@ -172,6 +183,15 @@
     }
 
     public var isSimulation: Bool { environment.isSimulation }
+
+    /// A resize found on relaunch needs the installer's live activity monitor.
+    public var relaunchResizeWork: ActiveWorkDisplay? {
+      guard !isSimulation, case .unsupported(let failure) = phase,
+        let work = failure.device?.activeWork, work.activeResizeStoreIdentifier != nil
+      else { return nil }
+      return work
+    }
+
     /// Covers helper credential verification, execution, and final app handoff.
     /// Waiting for the payload never prevents closing or quitting the app.
     /// Unlike hasExecutionStarted, it clears on terminal outcomes so shutdown works.
@@ -248,7 +268,7 @@
     private var installStartedAt = Date()
     /// The last successfully inspected host, kept so a re-plan that surfaces
     /// an existing install can still name the Mac it refused.
-    private var lastHost: HostDisplay?
+    public private(set) var lastHost: HostDisplay?
     private var lastOmarchyBytes: UInt64?
     private var lastPrepared: (plan: PlanDisplay, update: AssetProgressUpdate)?
     /// The approved plan the engine refused before changing the disk, kept so
@@ -489,9 +509,10 @@
             }
           }
           startPrefetchIfNeeded()
-        case .existingInstallChoice(let options):
+        case .existingInstallChoice(let options, let removable):
           // Never replace, never install alongside: say what was found and
-          // stop. The only way forward is to remove the existing copy first.
+          // stop. Carry the fresh scan's installs and removal eligibility so
+          // the panel wording matches the current layout, not Welcome's scan.
           stopPrefetch()
           guard let host, !options.isEmpty else {
             // A choice without the host context (or without options) has no
@@ -504,7 +525,9 @@
             )
             return
           }
-          phase = .existingInstallRefused(host: host)
+          let updatedHost = host.withExistingInstalls(options, removable: removable)
+          lastHost = updatedHost
+          phase = .existingInstallRefused(host: updatedHost)
         }
       } catch {
         // Even after a size change: the failed page only offers a fresh

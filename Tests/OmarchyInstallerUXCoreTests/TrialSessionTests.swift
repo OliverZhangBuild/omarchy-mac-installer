@@ -22,6 +22,7 @@
     var unregisterError: Error?
     var runsFetchedKit = false
     var exportInOutbox = false
+    var offersNativeExports = false
 
     func space() -> TrialSpace { currentSpace }
     func vmBytes() async -> Int64 { 9_400_000_000 }
@@ -258,6 +259,27 @@
       XCTAssertFalse(landing(.installerPage).showsLanding)
     }
 
+    func testLandingAndMenuKeepTheMacCheckDiagnosticsForCopying() {
+      let diagnostic = "Inspection failed\nUnexpected response from helper"
+      let failure = FailureDisplay(
+        headline: "Mac check failed", plainDetail: "Couldn’t check this Mac.",
+        technicalDetail: diagnostic, remedy: "Copy the error details.")
+      let trial = landing(.unsupported(failure))
+      guard case .unavailable(let reason) = trial.landing.install else {
+        return XCTFail("Expected an unavailable install")
+      }
+      XCTAssertEqual(reason.line, failure.headline)
+      XCTAssertEqual(
+        reason.detail, "Couldn’t check this Mac. Copy the error details.\n\n" + diagnostic)
+      XCTAssertEqual(reason.technicalDetail, diagnostic)
+      XCTAssertEqual(trial.installMenuAction, .explain(reason))
+
+      let repeated = FailureDisplay(
+        headline: failure.headline, plainDetail: diagnostic, technicalDetail: diagnostic)
+      XCTAssertEqual(PlainLanguage.trialInstallReason(repeated).detail, diagnostic)
+      XCTAssertNil(PlainLanguage.trialInstallReason(tooLittleSpace).technicalDetail)
+    }
+
     func testInstallIsDisabledWithItsReason() throws {
       func reason(_ status: TrialInstallStatus) throws -> TrialInstallReason {
         guard case .unavailable(let reason) = landing(status).landing.install else {
@@ -445,8 +467,8 @@
           exportWaitsInOutbox: trial.exportWaitsInOutbox, phase: trial.phase),
         .waiting(stopping: false))
 
-      var published = 0
-      trial.shutDownToPublishExport { published += 1 }
+      let request = try XCTUnwrap(trial.migrationRequest)
+      trial.shutDownToPublishExport()
       XCTAssertEqual(environment.shutdowns, 1)
       XCTAssertEqual(trial.phase, .stopping)
       XCTAssertEqual(
@@ -456,7 +478,7 @@
         .waiting(stopping: true))
       environment.exportInOutbox = false
       send(.exited(status: 0))
-      XCTAssertEqual(published, 1)
+      XCTAssertNotEqual(trial.migrationRequest, request)
       XCTAssertFalse(trial.exportWaitsInOutbox)
       XCTAssertTrue(trial.showsMigrationNotice, "The sheet stays to offer the published export")
       XCTAssertEqual(installs, 0)
@@ -464,6 +486,59 @@
       trial.continueToInstall()
       XCTAssertEqual(installs, 1)
       XCTAssertEqual(environment.shutdowns, 1, "Omarchy is already down")
+    }
+
+    func testOnlyARunningVMWithTheExportShareOffersTheMenuCommand() throws {
+      let environment = FakeTrialEnvironment()
+      environment.makeVM()
+      let trial = TrialSession(environment: environment)
+      trial.openAtLaunch()
+      trial.start()
+      let send = try XCTUnwrap(environment.onEvent)
+      send(.ready)
+      XCTAssertFalse(trial.offersNativeExports)
+      environment.offersNativeExports = true
+      XCTAssertTrue(trial.offersNativeExports)
+      send(.exited(status: 0))
+      XCTAssertFalse(trial.offersNativeExports)
+    }
+
+    func testGuestShutdownRefreshesAnOpenSheetEvenIfTheOutboxWasEmpty() throws {
+      let environment = FakeTrialEnvironment()
+      environment.makeVM()
+      let trial = TrialSession(environment: environment)
+      trial.openAtLaunch()
+      trial.start()
+      let send = try XCTUnwrap(environment.onEvent)
+      send(.ready)
+      trial.follow(.supported)
+      trial.chooseInstall {}
+      let request = try XCTUnwrap(trial.migrationRequest)
+      send(.stopping)
+      XCTAssertEqual(trial.migrationRequest, request)
+      send(.exited(status: 0))
+      XCTAssertTrue(trial.showsMigrationNotice)
+      XCTAssertNotEqual(trial.migrationRequest, request)
+      XCTAssertFalse(trial.exportWaitsInOutbox)
+      XCTAssertEqual(environment.shutdowns, 0)
+    }
+
+    func testDismissalWhilePublishingDoesNotRestartTheOfferOnExit() throws {
+      let environment = FakeTrialEnvironment()
+      environment.makeVM()
+      environment.exportInOutbox = true
+      let trial = TrialSession(environment: environment)
+      trial.openAtLaunch()
+      trial.start()
+      let send = try XCTUnwrap(environment.onEvent)
+      send(.ready)
+      trial.follow(.supported)
+      trial.chooseInstall { XCTFail("Cancelled") }
+      trial.shutDownToPublishExport()
+      trial.dismissMigrationNotice()
+      send(.exited(status: 0))
+      XCTAssertNil(trial.migrationRequest)
+      XCTAssertFalse(trial.showsMigrationNotice)
     }
 
     func testShutDownToPublishNeedsAWaitingExport() throws {
@@ -476,11 +551,11 @@
       trial.follow(.supported)
       trial.chooseInstall {}
       XCTAssertFalse(trial.exportWaitsInOutbox)
-      trial.shutDownToPublishExport {}
+      trial.shutDownToPublishExport()
       XCTAssertEqual(environment.shutdowns, 0)
       trial.dismissMigrationNotice()
       environment.exportInOutbox = true
-      trial.shutDownToPublishExport {}
+      trial.shutDownToPublishExport()
       XCTAssertEqual(environment.shutdowns, 0, "Only from the sheet")
     }
 
@@ -594,6 +669,26 @@
       trial.shutDown()
       send(.exited(status: 0))
       XCTAssertEqual(trial.phase, .hidden)
+    }
+
+    func testActiveResizeKeepsTheInstallerMonitorOnScreenUntilRecheck() async {
+      let environment = MockInstallerEnvironment()
+      let resize = ActiveWorkDisplay(helperWorking: false, activeResizeStoreIdentifier: "disk0s2")
+      environment.host = HostDisplay(chipAndSpace: "", supported: false, activeWork: resize)
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      XCTAssertEqual(session.relaunchResizeWork, resize)
+      XCTAssertEqual(session.trialInstallStatus, .installerPage)
+      let trial = ready(FakeTrialEnvironment())
+      trial.follow(session.trialInstallStatus)
+      XCTAssertEqual(trial.phase, .hidden)
+      XCTAssertFalse(trial.showsLanding)
+
+      environment.host = HostDisplay(chipAndSpace: "", supported: true)
+      await session.inspect()
+      XCTAssertNil(session.relaunchResizeWork)
+      trial.follow(session.trialInstallStatus)
+      XCTAssertTrue(trial.showsLanding)
     }
 
     func testTheInstallerPhaseDecidesWhereTrySits() {
@@ -972,7 +1067,13 @@
       await trial.setUpBridgedNetwork()
       XCTAssertEqual(environment.shutdowns, 1)
       send(.exited(status: 0))
+      // The VM is ready again before the suspended repair can resume.
+      guard case .ready = trial.phase else { return XCTFail("Expected the Try screen") }
+      XCTAssertFalse(trial.canStart)
+      trial.start()
+      XCTAssertFalse(trial.isActive)
       await repair.value
+      XCTAssertTrue(trial.canStart)
       XCTAssertFalse(trial.bridgedNetworkChanging)
       XCTAssertEqual(environment.networkChanges, ["unregister", "register", "open login items"])
 

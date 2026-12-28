@@ -92,13 +92,13 @@
     },
     "build_script": {
       "path": "Recovery/build-app.sh",
-      "size_bytes": 6867,
-      "sha256": "defbd58eedcbfcfb02add1a91d9a95698e0e3fb27804814a503894615a058fb4"
+      "size_bytes": 6991,
+      "sha256": "0a8e5521c2fa5a8de04738959131f38c6755443c252ec03e66ac7f50ec5aed0e"
     },
     "install_data_inventory": {
       "path": "Recovery/Sources/Account/RecoveryInstallData.swift",
-      "size_bytes": 29391,
-      "sha256": "256d9d3a527362efc5f4b40e4c0f5abe4bbdc8f5ea5d497433273f30d71aa472"
+      "size_bytes": 29410,
+      "sha256": "fad3e742bad1d68322b0bda9bb3bb196bcbb53ad6b6479150266d6f70ce540f1"
     },
     "native_authorization_dir": "Recovery/Native",
     "native_authorization_files": [
@@ -121,6 +121,16 @@
         "path": "Recovery/Native/account-command.h",
         "size_bytes": 454,
         "sha256": "456b72663e289fbf17dddbe7a77dce74fe3b80d07f8bf1146f2a1494b89b23ad"
+      },
+      {
+        "path": "Recovery/Native/volume-bootable.c",
+        "size_bytes": 2483,
+        "sha256": "f9eca95df067849710d9c057363a0feb6c90805ece5ac450a19cc07112f9a6da"
+      },
+      {
+        "path": "Recovery/Native/volume-bootable.h",
+        "size_bytes": 463,
+        "sha256": "dcc672ac52e6d0c038e5fe5818dc04f00f52a3f6ed60b15a4cddf30ae5da63ef"
       }
     ],
     "forbidden_account_core_imports": [

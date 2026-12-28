@@ -127,19 +127,26 @@ struct OnePageInstallerView: View {
     }
     .sheet(isPresented: migrationNoticeBinding) {
       if let trial {
+        let request = trial.migrationRequest
         let offer = migrationOffer(trial)
         MigrationSheet(
           offer: offer,
           onPrimary: { migrate(offer, trial) },
           onInstallWithoutMigrating: {
-            Task {
-              await session.declineTryExport()
-              trial.continueToInstall()
-            }
+            session.declineTryExport()
+            trial.continueToInstall()
           },
-          onCancel: { trial.dismissMigrationNotice() }
+          onCancel: cancelMigration
         )
-        .task { await session.offerNewestTryExport() }
+        .task(id: request) {
+          guard let request, trial.migrationRequest == request, !trial.exportWaitsInOutbox else {
+            return
+          }
+          await session.offerNewestTryExport(request: request)
+        }
+        .onDisappear {
+          if trial.migrationRequest == request { cancelMigration() }
+        }
       }
     }
     .sheet(isPresented: $showsRecoveryRetryConfirmation) {
@@ -182,11 +189,23 @@ struct OnePageInstallerView: View {
   }
 
   private var pageContentAlignment: Alignment {
-    switch session.phase {
+    Self.pageContentAlignment(
+      for: session.phase,
+      hasPendingRecoveryHandoff: pendingRecoveryHandoff != nil
+    )
+  }
+
+  static func pageContentAlignment(
+    for phase: InstallerSessionPhase,
+    hasPendingRecoveryHandoff: Bool
+  ) -> Alignment {
+    switch phase {
     case .failed:
       .top
     case .existingInstallRefused:
-      pendingRecoveryHandoff == nil ? .center : .top
+      hasPendingRecoveryHandoff ? .top : .center
+    case .awaitingRecovery(let handoff):
+      handoff.steps.count > 3 || handoff.warning != nil ? .top : .center
     default:
       .center
     }
@@ -200,8 +219,11 @@ struct OnePageInstallerView: View {
     await session.inspect()
     let channelRefresh = Task { await session.refreshChannelAvailability() }
     await session.refreshTryExports()
-    if case .welcome = session.phase, trial?.isAvailable != true, session.tryExports == .none {
-      await session.continueToPlan()
+    if case .welcome(let seen) = session.phase {
+      host = seen
+      if trial?.isAvailable != true, session.tryExports == .none {
+        await session.continueToPlan()
+      }
     }
     await channelRefresh.value
   }
@@ -216,7 +238,7 @@ struct OnePageInstallerView: View {
 
   @ViewBuilder
   private var header: some View {
-    if let host {
+    if let host = host ?? session.lastHost {
       HStack(spacing: Space.s + Space.xxs) {
         Text(host.header(chosenOmarchyBytes: chosenOmarchyBytes))
           .font(OmarchyTheme.eyebrow)
@@ -251,9 +273,7 @@ struct OnePageInstallerView: View {
       statusPanel(title: PlainLanguage.inspectingSubheadline)
 
     case .unsupported(let failure):
-      let relaunchWork =
-        !session.isSimulation && failure.device?.activeWork?.activeResizeStoreIdentifier != nil
-        ? failure.device?.activeWork : nil
+      let relaunchWork = session.relaunchResizeWork
       let displayedHeadline: String = {
         guard let store = relaunchWork?.activeResizeStoreIdentifier else { return failure.headline }
         switch relaunchResizeState {
@@ -311,11 +331,11 @@ struct OnePageInstallerView: View {
         onChoose: { id in Task { await session.chooseTryExport(id) } }
       )
 
-    case .existingInstallRefused:
+    case .existingInstallRefused(let refusedHost):
       if let handoff = pendingRecoveryHandoff {
         recoveryPanel(handoff)
       } else {
-        existingInstallRefusedPanel()
+        existingInstallRefusedPanel(for: refusedHost)
       }
 
     case .preparingPlan(let update), .planPrepared(_, let update):
@@ -555,29 +575,38 @@ struct OnePageInstallerView: View {
 
   private func migrationOffer(_ trial: TrialSession) -> TrialMigrationOffer {
     TrialMigrationOffer(
-      exports: session.tryExports, chosenID: session.chosenTryExportID,
+      exports: session.tryExportOfferRequest == trial.migrationRequest
+        ? session.tryExports : .notChecked,
+      chosenID: session.chosenTryExportID,
       check: session.tryExportCheck, exportWaitsInOutbox: trial.exportWaitsInOutbox,
-      phase: trial.phase)
+      phase: trial.phase, offersNativeExports: trial.offersNativeExports)
   }
 
   /// Install with These Files keeps the chosen export for the install; Shut
   /// Down Omarchy publishes the export it holds, then offers it.
   private func migrate(_ offer: TrialMigrationOffer, _ trial: TrialSession) {
+    guard offer == migrationOffer(trial) else { return }
     switch offer.primary {
     case .installWithExport(enabled: true):
       trial.continueToInstall()
     case .shutDownToPublish(enabled: true):
-      trial.shutDownToPublishExport { Task { await session.offerNewestTryExport() } }
+      trial.shutDownToPublishExport()
     case .installWithExport, .shutDownToPublish, nil:
       break
     }
+  }
+
+  private func cancelMigration() {
+    guard let trial, trial.showsMigrationNotice else { return }
+    session.declineTryExport()
+    trial.dismissMigrationNotice()
   }
 
   private var migrationNoticeBinding: Binding<Bool> {
     Binding(
       get: { trial?.showsMigrationNotice == true },
       set: { presented in
-        if !presented { trial?.dismissMigrationNotice() }
+        if !presented { cancelMigration() }
       }
     )
   }
@@ -676,13 +705,15 @@ struct OnePageInstallerView: View {
     }
   }
 
-  private func existingInstallRefusedPanel() -> some View {
+  private func existingInstallRefusedPanel(for refusedHost: HostDisplay) -> some View {
     Panel {
       Text(PlainLanguage.existingInstallHeadline)
         .font(OmarchyTheme.heading)
         .fixedSize(horizontal: false, vertical: true)
       Text(
-        "If you’d like to remove Omarchy and return its space to macOS, select Installation → Remove Omarchy from the menu bar."
+        PlainLanguage.existingInstallRemovalGuidance(
+          removable: refusedHost.existingInstallRemovable
+        )
       )
       .font(OmarchyTheme.body)
       .foregroundStyle(OmarchyTheme.secondaryText)
@@ -800,22 +831,16 @@ struct OnePageInstallerView: View {
           ? PlainLanguage.recoveryAccountFinishHeadline
           : PlainLanguage.recoveryAccountSetupHeadline,
         steps: PlainLanguage.recoveryAccountSteps(
-          volumeName: target.volumeName, holdInstruction: guide.holdInstruction,
+          volumeName: target.volumeName,
+          holdInstruction: guide.holdInstruction,
           resuming: resuming),
         warning: nil)
     }
     return HandoffDisplay(
       headline: "Finish the installation in Recovery",
-      steps: [
-        RecoveryStep(
-          number: 1,
-          title: "Shut down completely and wait about 20 seconds after the screen turns off."),
-        RecoveryStep(number: 2, title: guide.holdInstruction),
-        RecoveryStep(
-          number: 3,
-          title:
-            "Choose “\(target.volumeName)”, click Continue, then sign in with your macOS account."),
-      ],
+      steps: PlainLanguage.pendingRecoverySteps(
+        volumeName: target.volumeName,
+        holdInstruction: guide.holdInstruction),
       warning: "Don’t restart normally yet: unfinished setup can cause a boot loop.")
   }
 

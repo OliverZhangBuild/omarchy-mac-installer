@@ -246,7 +246,7 @@
         "Every offer hashes the export again, since its files may have changed")
     }
 
-    func testAChangedExportLosesItsCheck() async {
+    func testReplacingAVerifiedExportClearsTheSelectionUntilChosenAgain() async {
       let changed = TryOmarchyExportDisplay(
         id: Self.newer.id, publishedAt: Self.newer.publishedAt.addingTimeInterval(60),
         entries: Self.newer.entries, expandedBytes: Self.newer.expandedBytes,
@@ -263,10 +263,15 @@
 
       await session.refreshTryExports()
       XCTAssertEqual(session.tryExportCheck, .verified, "The same export keeps its check")
+      await session.inspect()
       await session.refreshTryExports()
-      XCTAssertEqual(session.chosenTryExportID, Self.newer.id)
+      XCTAssertNil(session.chosenTryExportID)
       XCTAssertEqual(session.tryExportCheck, .idle)
       XCTAssertNil(session.chosenTryExport)
+
+      await session.chooseTryExport(changed.id)
+      XCTAssertEqual(environment.checkedTryExports, [Self.newer.id, changed.id])
+      XCTAssertEqual(session.chosenTryExport, changed)
     }
 
     func testDecliningStopsAnOfferStillLooking() async {
@@ -278,12 +283,50 @@
 
       let offer = Task { await session.offerNewestTryExport() }
       await gate.waitUntilEntered()
-      await session.declineTryExport()
+      session.declineTryExport()
       await gate.release()
       await offer.value
       XCTAssertNil(session.chosenTryExportID)
       XCTAssertEqual(environment.checkedTryExports, [])
       XCTAssertEqual(environment.cancelledTryExportChecks, 1, "Declining stops a check under way")
+    }
+
+    func testDismissingDuringHashingCancelsAndDiscardsTheAnswer() async {
+      let environment = MockInstallerEnvironment()
+      environment.tryExportAnswers = [.found([Self.newer], unusable: 0)]
+      let gate = OperationGate()
+      environment.tryExportCheckGates = [gate]
+      let session = await welcomed(environment)
+      let offer = Task { await session.offerNewestTryExport() }
+      await gate.waitUntilEntered()
+      session.declineTryExport()
+      XCTAssertEqual(environment.cancelledTryExportChecks, 1)
+      await gate.release()
+      await offer.value
+      XCTAssertNil(session.chosenTryExportID)
+      XCTAssertEqual(session.tryExportCheck, .idle)
+    }
+
+    func testChangedExportCannotInheritAnInFlightCheck() async {
+      let environment = MockInstallerEnvironment()
+      let changed = TryOmarchyExportDisplay(
+        id: Self.newer.id, publishedAt: Self.newer.publishedAt,
+        entries: Self.newer.entries, expandedBytes: Self.newer.expandedBytes,
+        bundleBytes: Self.newer.bundleBytes + 1)
+      environment.tryExportAnswers = [
+        .found([Self.newer], unusable: 0), .found([changed], unusable: 0),
+      ]
+      let gate = OperationGate()
+      environment.tryExportCheckGates = [gate]
+      let session = await welcomed(environment)
+      let offer = Task { await session.offerNewestTryExport() }
+      await gate.waitUntilEntered()
+      await session.refreshTryExports()
+      await gate.release()
+      await offer.value
+      XCTAssertNil(session.chosenTryExport)
+      XCTAssertEqual(
+        session.tryExportCheck, .failed(PlainLanguage.tryExportFailure(.changedDuringVerification)))
     }
 
     func testThePlanShowsTheChosenExportOnlyOnceItsCheckPasses() async {

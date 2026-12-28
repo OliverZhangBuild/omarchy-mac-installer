@@ -13,6 +13,7 @@ import OmarchyInstallerUXCore
 final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable {
   private let lock = NSLock()
   private var hostInspection: AppleSiliconHostInspection?
+  private var plannedVolumeName: String?
   private var storageTopology: StorageTopology?
   private var storageInstallRecognition: StorageInstallRecognition?
   private var engineInspection: ValidatedEngineTranscript?
@@ -253,7 +254,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         )
       }
 
-      return display(
+      return Self.display(
         host: host, topology: probedTopology, recognition: effectiveRecognition,
         engine: engine, engineFailure: engineFailure,
         unsupportedModel: unsupportedModel)
@@ -270,6 +271,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   ) {
     lock.withLock {
       hostInspection = host
+      plannedVolumeName = nil
       storageTopology = topology
       storageInstallRecognition = recognition
       engineInspection = engine
@@ -511,6 +513,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         try IOKitHostFirmwareReader().read()
       }.value
       let metadata = try InstallerPayloadMetadata.load(from: release.assets.metadata.fileURL)
+      lock.withLock { plannedVolumeName = metadata.defaultOSName }
       let signedHardwareProfile = release.assets.resolvedHardwareProfile
       let topologyRecognition = freshTopology.recognizeForInstall(osLabel: metadata.defaultOSName)
       let refusalTargets = Self.existingInstalls(
@@ -519,7 +522,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         includeIncompleteRemnants: true
       )
       if !refusalTargets.isEmpty {
-        return .existingInstallChoice(refusalTargets)
+        return .existingInstallChoice(
+          refusalTargets,
+          removable: freshTopology.removalCanAcceptIncompleteLayout
+        )
       }
       do {
         signedInspection = try EngineInspectionRunner().inspectNative(
@@ -612,7 +618,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       includeIncompleteRemnants: true
     )
     if !existing.isEmpty {
-      return .existingInstallChoice(existing)
+      return .existingInstallChoice(
+        existing,
+        removable: activeTopology.removalCanAcceptIncompleteLayout
+      )
     }
     let noGuardFloors: [String: UInt64]
     do {
@@ -627,7 +636,12 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       throw error
     }
     let chosenID = lock.withLock { tryExportForInstall }
-    let chosenExport = chosenID.flatMap { tryExportShelf.verifiedExport(id: $0) }
+    let chosenExport: TryOmarchyExport? =
+      if let chosenID {
+        await tryExportShelf.verifiedExport(id: chosenID)
+      } else {
+        nil
+      }
     func recommend(additionalMinimumBytes: UInt64) throws -> InstallerAllocationRecommendation {
       try InstallerAllocationRecommendation(
         inventory: inventory,
@@ -986,7 +1000,13 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         InstallationTimingHistory.recordCompleted(seconds: nonShrinkSeconds)
       }
     }
-    return Self.completionDisplay(progress, installConf: installConf, tryExport: tryExport)
+    let volumeName = lock.withLock { plannedVolumeName ?? "Omarchy" }
+    return Self.completionDisplay(
+      progress,
+      installConf: installConf,
+      volumeName: volumeName,
+      tryExport: tryExport
+    )
   }
 
   /// Any failure leaves the export in Exports and the install as it is.
@@ -1039,7 +1059,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
   // MARK: Display mapping
 
-  private func display(
+  static func display(
     host: AppleSiliconHostInspection,
     topology: StorageTopology?,
     recognition: StorageInstallRecognition?,
@@ -1055,9 +1075,15 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
 
     let effectiveRecognition = recognition ?? topology?.recognizeForInstall()
+    let removalCanAccept = topology?.removalCanAcceptIncompleteLayout
     let existing = Self.existingInstalls(in: engine, recognition: effectiveRecognition)
     let incompleteReason =
-      existing.isEmpty ? Self.incompleteInstallBlockingReason(for: effectiveRecognition) : nil
+      existing.isEmpty
+      ? Self.incompleteInstallBlockingReason(
+        for: effectiveRecognition,
+        removalCanAcceptLayout: removalCanAccept
+      )
+      : nil
     let space =
       existing.isEmpty && incompleteReason == nil
       ? Self.spaceCheck(engine: engine, host: host, topology: topology) : nil
@@ -1082,9 +1108,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         && engine?.support == .supported,
       blockingReason: blockingReason(
         host: host,
-        engineFailure: engineFailure ?? incompleteReason ?? metricsBlockingReason
+        engineFailure: incompleteReason ?? engineFailure ?? metricsBlockingReason
       ),
       existingInstalls: existing,
+      existingInstallRemovable: removalCanAccept ?? true,
       spaceShortfall: space?.shortfall,
       unsupportedModel: unsupportedModel,
       powerButtonGuide: MacPowerButtonGuide(
@@ -1170,6 +1197,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       expert: false
     )
     try FirmwareCatalog.current.requireAvailable(
+      host: firmware,
       minver: compiledMinver,
       available: compiledAvailable
     )
@@ -1295,18 +1323,32 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   }
 
   /// Distinct Welcome-screen blocking copy for bare stubs and partial Omarchy
-  /// remnants recognized by `StorageInstallRecognition`, directing the owner to
-  /// `Installation → Remove Omarchy…` without conflating them with a complete
-  /// installed system.
+  /// remnants recognized by `StorageInstallRecognition`. Directs the owner to
+  /// `Installation → Remove Omarchy…` only when `RemovalLayout.recognize`
+  /// accepts the layout; otherwise asks the owner to review it in Disk Utility.
   static func incompleteInstallBlockingReason(
-    for recognition: StorageInstallRecognition?
+    for recognition: StorageInstallRecognition?,
+    removalCanAcceptLayout: Bool? = nil
   ) -> String? {
     switch recognition {
     case .bareStub(let partition, let volumeName):
+      if removalCanAcceptLayout == false {
+        return
+          "An unfinished “\(volumeName)” startup container (\(partition.identifier), \(PlainLanguage.bytes(partition.sizeBytes))) was found on this Mac, but Remove Omarchy can’t clean up this layout automatically. Review the partition in Disk Utility before starting a new installation."
+      }
       return
         "An unfinished “\(volumeName)” startup container (\(partition.identifier), \(PlainLanguage.bytes(partition.sizeBytes))) was found on this Mac. Choose Installation → Remove Omarchy… from the menu bar to clean it up before starting a new installation."
     case .partialInstall(let partitions):
       let identifiers = partitions.map(\.identifier).joined(separator: ", ")
+      let canRemove = removalCanAcceptLayout ?? Self.partialLayoutShapeLooksRemovable(partitions)
+      if !canRemove {
+        if partitions.count == 1, partitions[0].contentType == "Apple_APFS" {
+          return
+            "An unfinished Omarchy startup container (\(identifiers)) was found on this Mac without an EFI partition. Remove Omarchy can’t clean up this partial layout yet; review the partition in Disk Utility before starting a new installation."
+        }
+        return
+          "An incomplete Omarchy layout (\(identifiers)) was found on this Mac, but Remove Omarchy can’t clean up this partition layout automatically. Review those partitions in Disk Utility before starting a new installation."
+      }
       return
         "An incomplete Omarchy installation (\(identifiers)) was found on this Mac. Choose Installation → Remove Omarchy… from the menu bar to inspect and clean it up before starting a new installation."
     case .clean, .trappedContainer, .completeInstalls, nil:
@@ -1314,7 +1356,22 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
   }
 
-  private func blockingReason(
+  /// Conservative structural fallback used only when no `StorageTopology` was
+  /// supplied to evaluate `RemovalLayout.recognize`: Remove only accepts
+  /// `stub + EFI` with 0–2 trailing Linux partitions.
+  private static func partialLayoutShapeLooksRemovable(_ partitions: [StoragePartition]) -> Bool {
+    guard partitions.count >= 2, partitions.count <= 4,
+      partitions[0].contentType == "Apple_APFS",
+      partitions[1].contentType == "EFI"
+    else {
+      return false
+    }
+    return partitions.dropFirst(2).allSatisfy {
+      $0.contentType == StorageTopology.linuxFilesystemType
+    }
+  }
+
+  private static func blockingReason(
     host: AppleSiliconHostInspection,
     engineFailure: String?
   ) -> String? {
@@ -1358,23 +1415,46 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   static func completionDisplay(
     _ progress: InstallerExecutionProgress,
     installConf: InstallConfHandoff = .recorded,
+    volumeName: String = "Omarchy",
+    tryExport: TryExportStagingOutcome? = nil
+  ) -> CompletionDisplay {
+    completionDisplay(
+      nextAction: progress.nextAction,
+      requiredHumanSteps: progress.requiredHumanSteps,
+      installConf: installConf,
+      volumeName: volumeName,
+      tryExport: tryExport
+    )
+  }
+
+  static func completionDisplay(
+    nextAction: InstallerNextAction,
+    requiredHumanSteps: [String],
+    installConf: InstallConfHandoff = .recorded,
+    volumeName: String = "Omarchy",
     tryExport: TryExportStagingOutcome? = nil
   ) -> CompletionDisplay {
     let handoff: HandoffDisplay?
     let warning = PlainLanguage.installConfWarning(installConf)
     let tryExportLine = tryExport.map(PlainLanguage.tryExportStaging)
-    switch progress.nextAction {
+    switch nextAction {
     case .enterRecovery:
       handoff = HandoffDisplay(
         headline: PlainLanguage.recoveryHeadline,
-        steps: PlainLanguage.recoverySteps(for: progress.requiredHumanSteps),
+        steps: PlainLanguage.recoverySteps(
+          for: requiredHumanSteps,
+          volumeName: volumeName
+        ),
         warning: warning,
         tryExport: tryExportLine
       )
     case .attachInstallationMedia:
       handoff = HandoffDisplay(
         headline: PlainLanguage.mediaHeadline,
-        steps: PlainLanguage.recoverySteps(for: progress.requiredHumanSteps),
+        steps: PlainLanguage.recoverySteps(
+          for: requiredHumanSteps,
+          volumeName: volumeName
+        ),
         warning: warning,
         tryExport: tryExportLine
       )
@@ -1383,11 +1463,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
 
     return CompletionDisplay(
-      nextAction: progress.nextAction,
-      headline: progress.nextAction == .verifyInstalledSystem
+      nextAction: nextAction,
+      headline: nextAction == .verifyInstalledSystem
         ? PlainLanguage.doneHeadline : PlainLanguage.recoveryHeadline,
       subheadline: PlainLanguage.nextActionMessage(
-        progress.nextAction, installConf: installConf),
+        nextAction, installConf: installConf),
       verified: PlainLanguage.doneVerifiedRows,
       handoff: handoff,
       tryExport: tryExportLine
