@@ -250,6 +250,39 @@
       }
     }
 
+    func testFreeSpaceShortfallAndFirmwareBelowReleaseSurfaceSummaries() throws {
+      let shortfall = MacOSFreeSpaceShortfall(
+        requiredBytes: 12 << 30,
+        availableBytes: 5 << 30
+      )
+      let spaceNotice = try XCTUnwrap(NativeInstallPlanner.engineFailureNotice(for: shortfall))
+      XCTAssertEqual(spaceNotice.reason, .insufficientMacOSFreeSpace)
+      XCTAssertTrue(spaceNotice.diskUnchanged)
+      let spaceDisplay = PlainLanguage.engineFailure(spaceNotice, technicalDetail: "tech")
+      XCTAssertEqual(
+        spaceDisplay.headline,
+        "Not enough free space on macOS to prepare installation"
+      )
+      XCTAssertTrue(spaceDisplay.plainDetail.contains(shortfall.summary))
+      XCTAssertFalse(spaceDisplay.remedy?.contains("to start over") ?? false)
+
+      let fwError = FirmwareEligibilityError.firmwareBelowRelease(
+        FirmwareShortfall(
+          version: "14.8.3",
+          check: .boot,
+          detected: "10151.1.1",
+          required: "10151.140.19"
+        )
+      )
+      let fwNotice = try XCTUnwrap(NativeInstallPlanner.engineFailureNotice(for: fwError))
+      XCTAssertEqual(fwNotice.reason, .firmwareBelowRelease)
+      XCTAssertTrue(fwNotice.diskUnchanged)
+      let fwDisplay = PlainLanguage.engineFailure(fwNotice, technicalDetail: "tech")
+      XCTAssertEqual(fwDisplay.headline, "Update macOS to install this release")
+      XCTAssertTrue(fwDisplay.plainDetail.contains(fwError.engineErrorMessage))
+      XCTAssertFalse(fwDisplay.remedy?.contains("to start over") ?? false)
+    }
+
     func testUnsupportedModelNamesTheMacAndTheCatalogFamilies() throws {
       let display = PlainLanguage.failure(
         for: InstallerAssetPreparationError.notInCatalog(
@@ -414,6 +447,46 @@
       )
 
       XCTAssertEqual(PlainLanguage.recoverySteps(for: []), steps)
+    }
+
+    func testRecoveryStepsAlwaysUseDirectStartupDiskGuidance() throws {
+      let steps = PlainLanguage.recoverySteps(
+        for: ["enterOneTrueRecovery", "authenticateMachineOwner"]
+      )
+      XCTAssertEqual(steps.count, 3)
+      XCTAssertEqual(steps.map(\.number), [1, 2, 3])
+      XCTAssertEqual(steps[2].title, "Finish installation")
+      let detail = try XCTUnwrap(steps[2].detail)
+      XCTAssertEqual(
+        detail,
+        "Choose Omarchy, click Continue, then sign in with your macOS account."
+      )
+      XCTAssertFalse(detail.contains("Options (not"))
+      XCTAssertFalse(detail.contains("Utilities → Terminal"))
+
+      let spaced = PlainLanguage.pendingRecoverySteps(
+        volumeName: "Omarchy Disk",
+        holdInstruction: "Hold the power button."
+      )
+      XCTAssertEqual(spaced.count, 3)
+      XCTAssertEqual(
+        spaced[2].title,
+        "Choose “Omarchy Disk”, click Continue, then sign in with your macOS account."
+      )
+      XCTAssertNil(spaced[2].detail)
+
+      let accountSteps = PlainLanguage.recoveryAccountSteps(
+        volumeName: "Omarchy",
+        holdInstruction: "Hold the power button.",
+        resuming: false
+      )
+      XCTAssertEqual(accountSteps.count, 4)
+      XCTAssertEqual(
+        accountSteps[2].title,
+        "Choose “Omarchy”, click Continue, then sign in with your macOS account."
+      )
+      XCTAssertNil(accountSteps[2].detail)
+      XCTAssertTrue(accountSteps[3].title.contains("Create Recovery Account"))
     }
 
     func testKnownErrorsMapToDistinctHeadlinesAndKeepTechnicalDetail() {

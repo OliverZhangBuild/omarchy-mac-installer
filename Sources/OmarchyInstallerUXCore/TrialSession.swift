@@ -165,7 +165,8 @@
 
   extension InstallerSession {
     public var trialInstallStatus: TrialInstallStatus {
-      TrialInstallStatus(
+      if relaunchResizeWork != nil { return .installerPage }
+      return TrialInstallStatus(
         phase, isBusy: isBusy,
         pendingRecovery: recoveryAccount?.target != nil
           && (!recoveryAccountDeferred || showsRecoveryAccountSetup))
@@ -178,6 +179,7 @@
     public let line: String
     public let headline: String
     public let detail: String
+    public let technicalDetail: String?
     public let canCheckAgain: Bool
   }
 
@@ -300,7 +302,7 @@
 
     public var canStart: Bool {
       guard case .ready(let space, _) = phase else { return false }
-      return space.isEnough
+      return space.isEnough && !bridgedNetworkChanging
     }
 
     public var startTitle: String {

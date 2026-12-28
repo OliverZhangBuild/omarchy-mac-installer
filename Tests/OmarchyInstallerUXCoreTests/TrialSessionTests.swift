@@ -259,6 +259,27 @@
       XCTAssertFalse(landing(.installerPage).showsLanding)
     }
 
+    func testLandingAndMenuKeepTheMacCheckDiagnosticsForCopying() {
+      let diagnostic = "Inspection failed\nUnexpected response from helper"
+      let failure = FailureDisplay(
+        headline: "Mac check failed", plainDetail: "Couldn’t check this Mac.",
+        technicalDetail: diagnostic, remedy: "Copy the error details.")
+      let trial = landing(.unsupported(failure))
+      guard case .unavailable(let reason) = trial.landing.install else {
+        return XCTFail("Expected an unavailable install")
+      }
+      XCTAssertEqual(reason.line, failure.headline)
+      XCTAssertEqual(
+        reason.detail, "Couldn’t check this Mac. Copy the error details.\n\n" + diagnostic)
+      XCTAssertEqual(reason.technicalDetail, diagnostic)
+      XCTAssertEqual(trial.installMenuAction, .explain(reason))
+
+      let repeated = FailureDisplay(
+        headline: failure.headline, plainDetail: diagnostic, technicalDetail: diagnostic)
+      XCTAssertEqual(PlainLanguage.trialInstallReason(repeated).detail, diagnostic)
+      XCTAssertNil(PlainLanguage.trialInstallReason(tooLittleSpace).technicalDetail)
+    }
+
     func testInstallIsDisabledWithItsReason() throws {
       func reason(_ status: TrialInstallStatus) throws -> TrialInstallReason {
         guard case .unavailable(let reason) = landing(status).landing.install else {
@@ -650,6 +671,26 @@
       XCTAssertEqual(trial.phase, .hidden)
     }
 
+    func testActiveResizeKeepsTheInstallerMonitorOnScreenUntilRecheck() async {
+      let environment = MockInstallerEnvironment()
+      let resize = ActiveWorkDisplay(helperWorking: false, activeResizeStoreIdentifier: "disk0s2")
+      environment.host = HostDisplay(chipAndSpace: "", supported: false, activeWork: resize)
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      XCTAssertEqual(session.relaunchResizeWork, resize)
+      XCTAssertEqual(session.trialInstallStatus, .installerPage)
+      let trial = ready(FakeTrialEnvironment())
+      trial.follow(session.trialInstallStatus)
+      XCTAssertEqual(trial.phase, .hidden)
+      XCTAssertFalse(trial.showsLanding)
+
+      environment.host = HostDisplay(chipAndSpace: "", supported: true)
+      await session.inspect()
+      XCTAssertNil(session.relaunchResizeWork)
+      trial.follow(session.trialInstallStatus)
+      XCTAssertTrue(trial.showsLanding)
+    }
+
     func testTheInstallerPhaseDecidesWhereTrySits() {
       let host = HostDisplay(chipAndSpace: "", supported: true)
       XCTAssertEqual(
@@ -1026,7 +1067,13 @@
       await trial.setUpBridgedNetwork()
       XCTAssertEqual(environment.shutdowns, 1)
       send(.exited(status: 0))
+      // The VM is ready again before the suspended repair can resume.
+      guard case .ready = trial.phase else { return XCTFail("Expected the Try screen") }
+      XCTAssertFalse(trial.canStart)
+      trial.start()
+      XCTAssertFalse(trial.isActive)
       await repair.value
+      XCTAssertTrue(trial.canStart)
       XCTAssertFalse(trial.bridgedNetworkChanging)
       XCTAssertEqual(environment.networkChanges, ["unregister", "register", "open login items"])
 
