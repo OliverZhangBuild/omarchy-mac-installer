@@ -37,13 +37,19 @@ public struct InstallerAllocationRecommendation:
     targetBytes: UInt64 = Self.balancedTargetBytes,
     reservedBytes: UInt64 = 0,
     additionalMinimumBytes: UInt64 = 0,
+    recommendedExtraBytes: UInt64 = 0,
     additionalMinimumContainerBytesBySource: [String: UInt64] = [:],
     snapshotConstraint: () -> APFSSnapshotConstraint? = { nil }
   ) throws {
     let unit = PinnedAsahiPlanRequest.allocationUnitBytes
     let ranked = inventory.candidates.compactMap { candidate -> Ranked? in
+      // For free space the planner already raises the floor to the recommendation when it fits.
+      let includesExtra =
+        candidate.kind == "free"
+        && candidate.minimumInstallBytes == candidate.recommendedInstallBytes
+      let covered = includesExtra ? min(recommendedExtraBytes, additionalMinimumBytes) : 0
       var minimum = Self.alignUp(
-        Self.saturatingAdd(candidate.minimumInstallBytes, additionalMinimumBytes),
+        Self.saturatingAdd(candidate.minimumInstallBytes, additionalMinimumBytes - covered),
         unit: unit
       )
       let maximum: UInt64

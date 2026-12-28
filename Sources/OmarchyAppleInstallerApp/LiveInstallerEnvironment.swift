@@ -495,6 +495,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     let planCoordinator: InstallerPlanPreparationCoordinator
     let effectiveRecognition: StorageInstallRecognition
     let activeTopology: StorageTopology
+    var recommendedExtraBytes: UInt64 = 0
     if release.assets.repairManifest != nil {
       let stagedEngine = release.assets.engine
       let archive = try PinnedAsahiEngineArchive(
@@ -513,6 +514,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         try IOKitHostFirmwareReader().read()
       }.value
       let metadata = try InstallerPayloadMetadata.load(from: release.assets.metadata.fileURL)
+      recommendedExtraBytes = metadata.recommendedOSBytes - metadata.minimumOSBytes
       lock.withLock { plannedVolumeName = metadata.defaultOSName }
       let signedHardwareProfile = release.assets.resolvedHardwareProfile
       let topologyRecognition = freshTopology.recognizeForInstall(osLabel: metadata.defaultOSName)
@@ -648,6 +650,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         targetBytes: omarchyBytes ?? InstallerAllocationRecommendation.balancedTargetBytes,
         reservedBytes: planningReserve,
         additionalMinimumBytes: additionalMinimumBytes,
+        recommendedExtraBytes: recommendedExtraBytes,
         additionalMinimumContainerBytesBySource: noGuardFloors,
         snapshotConstraint: {
           APFSSnapshotInspector().constraint(in: activeTopology)
