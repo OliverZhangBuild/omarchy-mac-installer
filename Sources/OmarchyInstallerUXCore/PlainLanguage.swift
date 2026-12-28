@@ -23,6 +23,14 @@
     // MARK: Screen A2 — Existing install
 
     public static let existingInstallHeadline = "Omarchy is already installed"
+    public static func existingInstallRemovalGuidance(removable: Bool) -> String {
+      if removable {
+        return
+          "If you’d like to remove Omarchy and return its space to macOS, select Installation → Remove Omarchy from the menu bar."
+      }
+      return
+        "Remove Omarchy can’t clean up this partition layout automatically. Review the partitions in Disk Utility before starting a new installation."
+    }
     public static let setUpRecoveryAccount = "Set Up Recovery Password…"
     public static let recoveryAccountSetupHeadline = "Set up a recovery password"
     public static let finishRecoveryAccount = "Finish Recovery Password…"
@@ -34,17 +42,14 @@
     /// Account… on its completion screen, or, once the account was started,
     /// "Resume recovery setup" and then its authorization steps.
     public static func recoveryAccountSteps(
-      volumeName: String, holdInstruction: String, resuming: Bool
+      volumeName: String,
+      holdInstruction: String,
+      resuming: Bool
     ) -> [RecoveryStep] {
-      var steps = [
-        RecoveryStep(
-          number: 1,
-          title: "Shut down completely and wait about 20 seconds after the screen turns off."),
-        RecoveryStep(number: 2, title: holdInstruction),
-        RecoveryStep(
-          number: 3,
-          title: "Choose “\(volumeName)”, click Continue, then sign in with your macOS account."),
-      ]
+      var steps = pendingRecoverySteps(
+        volumeName: volumeName,
+        holdInstruction: holdInstruction
+      )
       if resuming {
         steps.append(
           RecoveryStep(
@@ -62,6 +67,23 @@
               "Choose Utilities → Create Recovery Account…, then choose a username and password."))
       }
       return steps
+    }
+
+    /// Steps shown when reopening the installer with an installation that has
+    /// finished Stage 1 on macOS and is still waiting for Recovery.
+    public static func pendingRecoverySteps(
+      volumeName: String,
+      holdInstruction: String
+    ) -> [RecoveryStep] {
+      [
+        RecoveryStep(
+          number: 1,
+          title: "Shut down completely and wait about 20 seconds after the screen turns off."),
+        RecoveryStep(number: 2, title: holdInstruction),
+        RecoveryStep(
+          number: 3,
+          title: "Choose “\(volumeName)”, click Continue, then sign in with your macOS account."),
+      ]
     }
 
     public static let closeInstaller = "Close"
@@ -323,7 +345,8 @@
     /// Numbered plain-language steps for the signed `requiredHumanSteps`
     /// tokens. Unknown tokens are surfaced rather than dropped.
     public static func recoverySteps(
-      for requiredHumanSteps: [String]
+      for requiredHumanSteps: [String],
+      volumeName: String = "Omarchy"
     ) -> [RecoveryStep] {
       var steps = [RecoveryStep]()
       var number = 1
@@ -342,7 +365,7 @@
       func authenticate() {
         append(
           "Finish installation",
-          "Choose Omarchy, click Continue, then sign in with your macOS account.")
+          "Choose \(volumeName), click Continue, then sign in with your macOS account.")
       }
       for token in requiredHumanSteps {
         switch token {
@@ -756,6 +779,31 @@
           technicalDetail: technicalDetail,
           remedy:
             "If an earlier resize stalled, restart macOS and choose Installation → Remove Omarchy… from the menu bar to check for and reclaim trapped space. Otherwise copy the error details and check macOS Disk Utility before trying again. \(engineDiagnosticsLocation)"
+        )
+      case .insufficientMacOSFreeSpace:
+        let detail = notice.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let summaryLine =
+          detail.isEmpty
+          ? "macOS does not have enough free space to prepare the installation files." : detail
+        return FailureDisplay(
+          headline: "Not enough free space on macOS to prepare installation",
+          plainDetail: "\(summaryLine) \(diskState)",
+          technicalDetail: technicalDetail,
+          remedy: unchanged
+            ? "Free up space on your macOS volume, then choose Check again."
+            : "Save the error details and check the verified installation record before trying again. \(engineDiagnosticsLocation)"
+        )
+      case .firmwareBelowRelease:
+        let detail = notice.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let summaryLine =
+          detail.isEmpty ? "This Mac’s firmware is older than this release requires." : detail
+        return FailureDisplay(
+          headline: "Update macOS to install this release",
+          plainDetail: "\(summaryLine) \(diskState)",
+          technicalDetail: technicalDetail,
+          remedy: unchanged
+            ? "Update macOS in System Settings → General → Software Update, then open this installer again."
+            : "Save the error details and check the verified installation record before trying again. \(engineDiagnosticsLocation)"
         )
       case .unclassified:
         return FailureDisplay(

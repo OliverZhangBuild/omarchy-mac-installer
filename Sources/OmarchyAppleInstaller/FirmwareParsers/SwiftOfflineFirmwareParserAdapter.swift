@@ -156,7 +156,8 @@
         fallbackArchiveTarGz: verifiedContract.fallbackArchiveTarGz,
         manifestEntryCount: verifiedContract.manifestEntryCount,
         warnings: parseOutcome.warnings,
-        paritySnapshot: verifiedContract.paritySnapshot
+        paritySnapshot: verifiedContract.paritySnapshot,
+        selectedWiFiFromSystem: parseOutcome.selectedWiFiFromSystem
       )
     }
 
@@ -166,6 +167,7 @@
       let vendorArtifacts: SwiftVendorFirmwareArtifacts
       let fallbackTarGz: Data
       let warnings: [OfflineFirmwareWarning]
+      let selectedWiFiFromSystem: Bool?
     }
 
     private func runPureSwiftCollectors(
@@ -186,7 +188,8 @@
 
       // Stage verified inputs into isolated symlink-free work subdirectories.
       var recoveryWiFiDir: URL?
-      if !manifest.recoveryInputs.wifiFiles.isEmpty {
+      if !manifest.recoveryInputs.wifiFiles.isEmpty || !manifest.recoveryInputs.wifiAliases.isEmpty
+      {
         for entry in manifest.recoveryInputs.wifiFiles {
           let sub = try strippingPrefix("recovery_inputs/wifi/", from: entry.relativePath)
           try writeStagedFile(
@@ -195,13 +198,15 @@
             data: try requireVerifiedData(entry.relativePath, from: verifiedFiles)
           )
         }
-        recoveryWiFiDir =
-          workURL
-          .appendingPathComponent("recovery", isDirectory: true)
-          .appendingPathComponent("usr", isDirectory: true)
-          .appendingPathComponent("share", isDirectory: true)
-          .appendingPathComponent("firmware", isDirectory: true)
-          .appendingPathComponent("wifi", isDirectory: true)
+        let recoveryWiFiRelative = "recovery/usr/share/firmware/wifi"
+        recoveryWiFiDir = workURL.appendingPathComponent(recoveryWiFiRelative, isDirectory: true)
+        if manifest.recoveryInputs.wifiFiles.isEmpty {
+          try FileManager.default.createDirectory(
+            at: recoveryWiFiDir!,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+          )
+        }
       }
 
       var recoveryBTDir: URL?
@@ -242,7 +247,8 @@
       }
 
       var systemWiFiDir: URL?
-      if !manifest.installedSystemWiFi.files.isEmpty
+      if (!manifest.installedSystemWiFi.files.isEmpty
+        || !manifest.installedSystemWiFi.wifiAliases.isEmpty)
         && manifest.installedSystemWiFi.sourceVolumeReadOnly
       {
         for entry in manifest.installedSystemWiFi.files {
@@ -254,6 +260,13 @@
           )
         }
         systemWiFiDir = workURL.appendingPathComponent("system_wifi", isDirectory: true)
+        if manifest.installedSystemWiFi.files.isEmpty {
+          try FileManager.default.createDirectory(
+            at: systemWiFiDir!,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+          )
+        }
       }
 
       var fudDir: URL?
@@ -287,24 +300,29 @@
       }
 
       var kernelcachePath: URL?
+      var kernelcacheBytes: Data?
       if let ipswKernel = manifest.ipswInputs.kernelcache {
         let kcName = basename(of: ipswKernel.relativePath)
+        let data = try requireVerifiedData(ipswKernel.relativePath, from: verifiedFiles)
         try writeStagedFile(
           workFD: workFD,
           relativePath: "kernel/\(kcName)",
-          data: try requireVerifiedData(ipswKernel.relativePath, from: verifiedFiles)
+          data: data
         )
+        kernelcacheBytes = data
         kernelcachePath =
           workURL
           .appendingPathComponent("kernel", isDirectory: true)
           .appendingPathComponent(kcName, isDirectory: false)
       } else if let firstKernel = manifest.recoveryInputs.kernelFiles.first {
         let kcName = basename(of: firstKernel.relativePath)
+        let data = try requireVerifiedData(firstKernel.relativePath, from: verifiedFiles)
         try writeStagedFile(
           workFD: workFD,
           relativePath: "kernel/\(kcName)",
-          data: try requireVerifiedData(firstKernel.relativePath, from: verifiedFiles)
+          data: data
         )
+        kernelcacheBytes = data
         kernelcachePath =
           workURL
           .appendingPathComponent("kernel", isDirectory: true)
@@ -318,7 +336,10 @@
         do {
           recoveryWiFiFiles = try SwiftWiFiFirmwareParser.collect(
             from: recoveryWiFiDir,
-            skipUpstreamC2: false
+            skipUpstreamC2: false,
+            aliases: manifest.recoveryInputs.wifiAliases,
+            maxFiles: limits.maxFileCount,
+            maxAliases: limits.maxWiFiAliasCount
           )
         } catch {
           throw parserFailure(
@@ -329,16 +350,46 @@
         recoveryWiFiMap = try uniqueDataMap(recoveryWiFiFiles, errorCode: "wifi_firmware_failed")
       }
 
+      // Prepare optional Apple N1 (Centauri) Wi-Fi/Bluetooth firmware early so
+      // Broadcom-only wlan_plist / radio checks can be bypassed iff Centauri
+      // personalization succeeds.
+      var centauriPrepared: (package: [String: Data], fallback: [String: Data])?
+      if !manifest.ipswInputs.centauriFiles.isEmpty {
+        let ticketRel = "ipsw_inputs/centauri/centauri.\(deviceClass).im4m"
+        let imageBytes = try requireVerifiedData(
+          "ipsw_inputs/centauri/ftab.bin", from: verifiedFiles)
+        let ticketBytes = try requireVerifiedData(ticketRel, from: verifiedFiles)
+        do {
+          let personalized = try CentauriFirmware.personalize(
+            image: imageBytes, ticket: ticketBytes)
+          centauriPrepared = (
+            package: [CentauriFirmware.firmwareName(machine: machine): personalized],
+            fallback: CentauriFirmware.fallback(
+              machine: machine,
+              image: imageBytes,
+              ticket: ticketBytes
+            )
+          )
+        } catch {
+          warnings.append(
+            OfflineFirmwareWarning(
+              code: "centauri_firmware_skipped",
+              message: NativeCentauriFirmware.warningLine(String(describing: error))
+            )
+          )
+        }
+      }
+
       var broadcomBoard: String?
       var wlanBoardError: String?
-      if !isNeo, let wlanEntry = manifest.ioregSnapshots.wlanPlist {
+      if !isNeo && centauriPrepared == nil, let wlanEntry = manifest.ioregSnapshots.wlanPlist {
         let wlanData = try requireVerifiedData(wlanEntry.relativePath, from: verifiedFiles)
         do {
           broadcomBoard = try SwiftWiFiFirmwareParser.parseBroadcomBoard(fromIORegPlist: wlanData)
         } catch {
           wlanBoardError = "\(machine): \(error)"
         }
-      } else if !isNeo {
+      } else if !isNeo && centauriPrepared == nil {
         throw parserFailure(
           code: "wifi_firmware_failed",
           message: "required Broadcom wlan ioreg snapshot (wlan_plist) is missing"
@@ -350,47 +401,127 @@
       var selectedWiFiMap = recoveryWiFiMap
       var selectedWiFiFromSystem = false
 
+      let isAuthoritativeSealedWiFi =
+        !isNeo && centauriPrepared == nil && recoveryWiFiDir == nil && systemWiFiDir != nil
+      if isAuthoritativeSealedWiFi && (wlanBoardError != nil || broadcomBoard == nil) {
+        let detail = wlanBoardError ?? "no Broadcom wlan board detected from wlan_plist"
+        throw parserFailure(
+          code: "wifi_firmware_failed",
+          message: "Sealed IPSW Wi-Fi firmware requires a valid Broadcom board: \(detail)"
+        )
+      }
+
       if wlanBoardError == nil, let board = broadcomBoard, let systemWiFiDir {
-        do {
-          let systemFiles = try SwiftWiFiFirmwareParser.collect(
-            from: systemWiFiDir,
-            skipUpstreamC2: false
-          )
-          let systemMap = try uniqueDataMap(systemFiles, errorCode: "wifi_firmware_failed")
-          wifiSources.append(systemMap)
-          if SwiftWiFiFirmwareParser.selectWiFiSource(
-            board: board,
-            system: systemMap,
-            recovery: recoveryWiFiMap
-          ) == .system {
-            selectedWiFiFiles = systemFiles
-            selectedWiFiMap = systemMap
-            selectedWiFiFromSystem = true
+        if isAuthoritativeSealedWiFi {
+          let systemFiles: [(String, SwiftFirmwareFile)]
+          do {
+            systemFiles = try SwiftWiFiFirmwareParser.collect(
+              from: systemWiFiDir,
+              skipUpstreamC2: false,
+              aliases: manifest.installedSystemWiFi.wifiAliases,
+              maxFiles: limits.maxFileCount,
+              maxAliases: limits.maxWiFiAliasCount
+            )
+          } catch {
+            throw parserFailure(
+              code: "wifi_firmware_failed",
+              message: "Sealed IPSW Wi-Fi firmware collection failed: \(error)"
+            )
           }
-        } catch {
-          recordWarning(
-            &warnings,
-            code: "installed_wifi_unreadable",
-            message: "Installed macOS Wi-Fi firmware unreadable: \(error)"
-          )
+          let systemMap = try uniqueDataMap(systemFiles, errorCode: "wifi_firmware_failed")
+          guard !systemFiles.isEmpty,
+            SwiftWiFiFirmwareParser.carriesWiFi(outputs: systemMap, board: board)
+          else {
+            throw parserFailure(
+              code: "wifi_firmware_failed",
+              message: "Sealed IPSW Wi-Fi firmware carried no usable files for board \(board)"
+            )
+          }
+          if let required = NativeSystemWiFiFirmware.m4ProMaxWiFi[machine] {
+            let missing = SwiftWiFiFirmwareParser.missingWiFi(
+              outputs: systemMap,
+              chip: required.chip,
+              board: board
+            )
+            guard missing.isEmpty else {
+              throw parserFailure(
+                code: "wifi_firmware_failed",
+                message: "Sealed IPSW Wi-Fi firmware incomplete for \(machine) (\(board)): "
+                  + missing.joined(separator: ", ")
+              )
+            }
+          }
+          wifiSources = [systemMap]
+          selectedWiFiFiles = systemFiles
+          selectedWiFiMap = systemMap
+          selectedWiFiFromSystem = true
+        } else {
+          do {
+            let systemFiles = try SwiftWiFiFirmwareParser.collect(
+              from: systemWiFiDir,
+              skipUpstreamC2: false,
+              aliases: manifest.installedSystemWiFi.wifiAliases,
+              maxFiles: limits.maxFileCount,
+              maxAliases: limits.maxWiFiAliasCount
+            )
+            let systemMap = try uniqueDataMap(systemFiles, errorCode: "wifi_firmware_failed")
+            wifiSources.append(systemMap)
+            if SwiftWiFiFirmwareParser.selectWiFiSource(
+              board: board,
+              system: systemMap,
+              recovery: recoveryWiFiMap
+            ) == .system {
+              selectedWiFiFiles = systemFiles
+              selectedWiFiMap = systemMap
+              selectedWiFiFromSystem = true
+            }
+          } catch {
+            recordWarning(
+              &warnings,
+              code: "installed_wifi_unreadable",
+              message: "Installed macOS Wi-Fi firmware unreadable: \(error)"
+            )
+          }
         }
       }
 
       if !selectedWiFiFiles.isEmpty {
         try addSortedToBuilder(&builder, files: selectedWiFiFiles)
       }
+      func addWiFiFallbackMembers(
+        prefix: String,
+        files: [FirmwareCapturedFile],
+        aliases: [String: String]
+      ) throws {
+        for entry in files {
+          let sub = try strippingPrefix(prefix, from: entry.relativePath)
+          fallbackMembers["firmware/wifi/\(sub)"] = try requireVerifiedData(
+            entry.relativePath, from: verifiedFiles)
+        }
+        for alias in aliases.keys.sorted() {
+          guard
+            let resolvedSub = try resolveWiFiAliasSubpath(
+              start: alias,
+              aliases: aliases
+            )
+          else { continue }
+          if let targetData = verifiedFiles["\(prefix)\(resolvedSub)"] {
+            fallbackMembers["firmware/wifi/\(alias)"] = targetData
+          }
+        }
+      }
       if selectedWiFiFromSystem {
-        for entry in manifest.installedSystemWiFi.files {
-          let sub = try strippingPrefix("installed_system_wifi/", from: entry.relativePath)
-          fallbackMembers["firmware/wifi/\(sub)"] = try requireVerifiedData(
-            entry.relativePath, from: verifiedFiles)
-        }
+        try addWiFiFallbackMembers(
+          prefix: "installed_system_wifi/",
+          files: manifest.installedSystemWiFi.files,
+          aliases: manifest.installedSystemWiFi.wifiAliases
+        )
       } else {
-        for entry in manifest.recoveryInputs.wifiFiles {
-          let sub = try strippingPrefix("recovery_inputs/wifi/", from: entry.relativePath)
-          fallbackMembers["firmware/wifi/\(sub)"] = try requireVerifiedData(
-            entry.relativePath, from: verifiedFiles)
-        }
+        try addWiFiFallbackMembers(
+          prefix: "recovery_inputs/wifi/",
+          files: manifest.recoveryInputs.wifiFiles,
+          aliases: manifest.recoveryInputs.wifiAliases
+        )
       }
 
       // 2. Bluetooth (Broadcom Recovery tree)
@@ -410,7 +541,7 @@
       }
 
       // Enforce Broadcom Wi-Fi/BT requirement when ADT declares a Broadcom board.
-      if !isNeo {
+      if !isNeo && centauriPrepared == nil {
         if let wlanBoardError {
           throw parserFailure(
             code: "wifi_firmware_failed",
@@ -558,6 +689,43 @@
           kernelError = error
         }
       }
+      // 5b. ProRes init rows from stub kernelcache (independent of ASMedia extraction):
+      // T6031, T6032, T6040, T6041, T6050, T8132, T8142, T8152, incl. standalone tables.
+      if let rawKC = kernelcacheBytes,
+        host.chipID.hasPrefix("0x"),
+        let chipID = UInt64(host.chipID.dropFirst(2), radix: 16),
+        ProResInitFirmware.applies(toChipID: chipID)
+      {
+        do {
+          let decoded = try IMG4PayloadExtractor.extract(from: rawKC)
+          if decoded.type == "krnl" {
+            for standalone in [false, true] {
+              if let outName = ProResInitFirmware.name(
+                forChipID: chipID, standalone: standalone)
+              {
+                if let rows = try ProResInitFirmware.extract(
+                  from: decoded.data, chipID: chipID, standalone: standalone)
+                {
+                  try addFileToBuilder(
+                    &builder,
+                    name: outName,
+                    file: SwiftFirmwareFile(name: outName, data: rows)
+                  )
+                }
+              }
+            }
+          }
+        } catch is CancellationError {
+          throw CancellationError()
+        } catch {
+          warnings.append(
+            OfflineFirmwareWarning(
+              code: "prores_init_skipped",
+              message: "ProRes initialization rows not collected: \(error)"
+            )
+          )
+        }
+      }
       if !asmediaCollected && !manifest.recoveryInputs.asmediaFiles.isEmpty {
         for entry in manifest.recoveryInputs.asmediaFiles {
           if basename(of: entry.relativePath) == "asm2214a-apple.bin" {
@@ -675,6 +843,168 @@
         )
       }
 
+      // 7b. SpeakerGuard speaker tuning (from pinned 27.2 restore images via sealed recipes)
+      if !manifest.ipswInputs.audioTuningFiles.isEmpty {
+        let sortedAudio = manifest.ipswInputs.audioTuningFiles.sorted {
+          $0.relativePath < $1.relativePath
+        }
+        var audioBundle = [String: Data]()
+        audioBundle.reserveCapacity(sortedAudio.count)
+        for entry in sortedAudio {
+          let sub = try strippingPrefix("ipsw_inputs/audio_tuning/", from: entry.relativePath)
+          audioBundle[sub] = try requireVerifiedData(entry.relativePath, from: verifiedFiles)
+        }
+        do {
+          try NativeAudioTuningInputs.validateBundle(audioBundle)
+        } catch {
+          throw parserFailure(
+            code: "audio_tuning_failed",
+            message: "Speaker tuning bundle validation failed: \(error)"
+          )
+        }
+        for sub in audioBundle.keys.sorted(by: NativePythonEncoding.precedes) {
+          let data = audioBundle[sub]!
+          let packagePath = "\(NativeAudioTuningInputs.packagePrefix)\(sub)"
+          try addFileToBuilder(
+            &builder,
+            name: packagePath,
+            file: SwiftFirmwareFile(name: packagePath, data: data)
+          )
+          fallbackMembers["\(NativeAudioTuningInputs.fallbackPrefix)\(sub)"] = data
+        }
+      }
+
+      // 7c. Built-in display calibration (stub IPSW tables, dven, factory ADCL/dCfg)
+      for entry in manifest.ipswInputs.displayCalibrationFiles.sorted(by: {
+        $0.relativePath < $1.relativePath
+      }) {
+        let base = try strippingPrefix("ipsw_inputs/display_calibration/", from: entry.relativePath)
+        let data = try requireVerifiedData(entry.relativePath, from: verifiedFiles)
+        guard data.count >= 12, data.prefix(4) == DisplayCalibrationFirmware.lcdaMagic else {
+          warnings.append(
+            OfflineFirmwareWarning(
+              code: "display_calibration_skipped",
+              message: "Display calibration table \(base) lacks LCDA header."
+            )
+          )
+          continue
+        }
+        let pkgName = "apple/display/\(machine)/\(base)"
+        try addFileToBuilder(
+          &builder, name: pkgName, file: SwiftFirmwareFile(name: pkgName, data: data))
+        fallbackMembers["display/\(machine)/\(base)"] = data
+      }
+      if let dvenEntry = manifest.ipswInputs.displayVendorCalibration {
+        let raw = try requireVerifiedData(dvenEntry.relativePath, from: verifiedFiles)
+        do {
+          let payload = try DisplayCalibrationFirmware.extractVendorCalibration(raw)
+          let pkgName = DisplayCalibrationFirmware.dvenPackageName(machine: machine)
+          try addFileToBuilder(
+            &builder, name: pkgName, file: SwiftFirmwareFile(name: pkgName, data: payload))
+          fallbackMembers[DisplayCalibrationFirmware.dvenFallbackName(machine: machine)] = raw
+        } catch {
+          warnings.append(
+            OfflineFirmwareWarning(
+              code: "display_vendor_calibration_skipped",
+              message: "Display vendor calibration not collected: \(error)"
+            )
+          )
+        }
+      }
+      if let adclEntry = manifest.iscFactory.adclRecord {
+        let raw = try requireVerifiedData(adclEntry.relativePath, from: verifiedFiles)
+        fallbackMembers["com.apple.factorydata/\(basename(of: adclEntry.relativePath))"] = raw
+        do {
+          let payload = try DisplayCalibrationFirmware.extractADCL(raw)
+          let pkgName = DisplayCalibrationFirmware.adclPackageName
+          try addFileToBuilder(
+            &builder, name: pkgName, file: SwiftFirmwareFile(name: pkgName, data: payload))
+        } catch {
+          warnings.append(
+            OfflineFirmwareWarning(
+              code: "display_adcl_skipped",
+              message: "Display ADCL calibration not collected: \(error)"
+            )
+          )
+        }
+      }
+      if let dcfgEntry = manifest.iscFactory.dcfgRecord {
+        let raw = try requireVerifiedData(dcfgEntry.relativePath, from: verifiedFiles)
+        fallbackMembers["com.apple.factorydata/\(basename(of: dcfgEntry.relativePath))"] = raw
+        do {
+          let payload = try DisplayCalibrationFirmware.extractDCfg(raw)
+          let pkgName = DisplayCalibrationFirmware.dcfgPackageName
+          try addFileToBuilder(
+            &builder, name: pkgName, file: SwiftFirmwareFile(name: pkgName, data: payload))
+        } catch {
+          warnings.append(
+            OfflineFirmwareWarning(
+              code: "display_dcfg_skipped",
+              message: "Display dCfg calibration not collected: \(error)"
+            )
+          )
+        }
+      }
+
+      // 7d. M3/M4 Bluetooth Taurus calibration (BWCl-* factory record)
+      if !isNeo, let bwclEntry = manifest.iscFactory.bwclRecord {
+        let raw = try requireVerifiedData(bwclEntry.relativePath, from: verifiedFiles)
+        let name = basename(of: bwclEntry.relativePath)
+        fallbackMembers["com.apple.factorydata/\(name)"] = raw
+        for (pkgName, data) in NativeBluetoothCalibrationInputs.files(factory: [name: raw]) {
+          try addFileToBuilder(
+            &builder, name: pkgName, file: SwiftFirmwareFile(name: pkgName, data: data))
+        }
+      }
+
+      // 7e. Camera ISP/ANE networks (`ispane.afpp`)
+      if let ispEntry = manifest.ipswInputs.ispANEFile {
+        let data = try requireVerifiedData(ispEntry.relativePath, from: verifiedFiles)
+        let pkgName = "apple/ispane-\(machine).afpp"
+        try addFileToBuilder(
+          &builder, name: pkgName, file: SwiftFirmwareFile(name: pkgName, data: data))
+        fallbackMembers["isp/afpp/\(machine)/\(ISPANESource.fileName)"] = data
+      }
+
+      // 7f. Apple N1 (Centauri) Wi-Fi/Bluetooth personalized FTAB
+      if let centauriPrepared {
+        for (pkgName, data) in centauriPrepared.package.sorted(by: { $0.key < $1.key }) {
+          try addFileToBuilder(
+            &builder, name: pkgName, file: SwiftFirmwareFile(name: pkgName, data: data))
+        }
+        for (fbName, data) in centauriPrepared.fallback {
+          fallbackMembers[fbName] = data
+        }
+      }
+
+      // 7g. Optional Kiwi touchscreen firmware (`Ap,TouchASICFW` + optional `GpCD-*`)
+      if let touchEntry = manifest.ipswInputs.touchscreenFirmware {
+        let raw = try requireVerifiedData(touchEntry.relativePath, from: verifiedFiles)
+        var factoryMap = [String: Data]()
+        if let gpcdEntry = manifest.iscFactory.gpcdRecord {
+          let gpcdRaw = try requireVerifiedData(gpcdEntry.relativePath, from: verifiedFiles)
+          let gpcdName = basename(of: gpcdEntry.relativePath)
+          factoryMap[gpcdName] = gpcdRaw
+          fallbackMembers["com.apple.factorydata/\(gpcdName)"] = gpcdRaw
+        }
+        do {
+          let converted = try KiwiFirmware.convert(raw, machine: machine, factory: factoryMap)
+          for (pkgName, data) in converted.files.sorted(by: { $0.key < $1.key }) {
+            try addFileToBuilder(
+              &builder, name: pkgName, file: SwiftFirmwareFile(name: pkgName, data: data))
+          }
+        } catch is CancellationError {
+          throw CancellationError()
+        } catch {
+          warnings.append(
+            OfflineFirmwareWarning(
+              code: "kiwi_touchscreen_skipped",
+              message: "Touch screen firmware not converted: \(error)"
+            )
+          )
+        }
+      }
+
       // 8. Neo Touch ID / Mesa (strictly offline, ZERO MSRk-* root-key reads or outputs)
       if isNeo {
         let touchIDRequired = required.contains(.touchID)
@@ -735,7 +1065,8 @@
       return PureSwiftParseOutcome(
         vendorArtifacts: vendorArtifacts,
         fallbackTarGz: fallbackTarGz,
-        warnings: warnings
+        warnings: warnings,
+        selectedWiFiFromSystem: selectedWiFiFromSystem
       )
     }
 
@@ -795,22 +1126,42 @@
 
         let chosenData = try requireVerifiedData(chosenEntry.relativePath, from: verifiedFiles)
         let neoRootURL = workURL.appendingPathComponent(neoRootRel, isDirectory: true)
+        let is26B123 = manifest.ipswInputs.pinnedRadio25G83Files.contains {
+          $0.relativePath == "ipsw_inputs/radio_25g83/sunrise/IZUBA_TxPwrLimit6G_MT79x1.dat"
+            || $0.relativePath
+              == "ipsw_inputs/radio_25g83/bluetooth/MT7932B1_OS_TypeB_2.0.177.0_260706180356.bin"
+        }
+        let btNames =
+          is26B123
+          ? SwiftMT7932FirmwareParser.btFirmware26B123
+          : SwiftMT7932FirmwareParser.btFirmware
 
         let baseFiles = try SwiftMT7932FirmwareParser.collect(
           fromRoot: neoRootURL,
           factoryDataDirectory: nil,
           chosenPlistData: chosenData,
           includePolicy: false,
-          policyPins: policyPinConfiguration
+          policyPins: policyPinConfiguration,
+          btFirmwareNames: btNames
         )
 
         var policyFiles: [String: Data] = [:]
         var policyError: Error?
         do {
-          let derived = try SwiftMT7932FirmwareParser.deriveCountryPolicy(
-            fromRoot: neoRootURL,
-            pins: policyPinConfiguration
-          )
+          let derived: [String: Data]
+          if is26B123 {
+            var tableInputs = [String: Data]()
+            for name in Neo26B123RegulatoryPolicy.inputSHA256.keys {
+              let bundlePath = "ipsw_inputs/radio_25g83/sunrise/\(name)"
+              tableInputs[name] = try requireVerifiedData(bundlePath, from: verifiedFiles)
+            }
+            derived = try Neo26B123RegulatoryPolicy.derive(tableInputs)
+          } else {
+            derived = try SwiftMT7932FirmwareParser.deriveCountryPolicy(
+              fromRoot: neoRootURL,
+              pins: policyPinConfiguration
+            )
+          }
           let missingBaseline = SwiftMT7932PolicyCompiler.requiredBaselinePolicies
             .map(\.path)
             .filter { derived[$0]?.isEmpty ?? true }
@@ -821,11 +1172,15 @@
             )
           }
           policyFiles = derived
+        } catch is CancellationError {
+          throw CancellationError()
         } catch {
+          try Task.checkCancellation()
           policyError = error
         }
 
-        var requiredNames = SwiftMT7932FirmwareParser.requiredBaseFirmwareNames
+        var requiredNames = SwiftMT7932FirmwareParser.requiredBaseFirmwareNames(
+          btFirmwareNames: btNames)
         if required {
           if let policyError {
             throw SwiftMT7932Error.policyError("Wi-Fi country policy: \(policyError)")
@@ -863,7 +1218,10 @@
         // downgrade to an optional warning.
       } catch let error as OfflineFirmwareParserError {
         throw error
+      } catch is CancellationError {
+        throw CancellationError()
       } catch {
+        try Task.checkCancellation()
         if required {
           throw parserFailure(
             code: "neo_radio_firmware_failed",
@@ -947,7 +1305,10 @@
         // downgrade to an optional warning.
       } catch let error as OfflineFirmwareParserError {
         throw error
+      } catch is CancellationError {
+        throw CancellationError()
       } catch {
+        try Task.checkCancellation()
         if required {
           throw parserFailure(
             code: "neo_touch_id_failed",
@@ -973,6 +1334,7 @@
       }
       var writer = SwiftTarArchiveWriter()
       var seenNames = Set<String>()
+      var canonicalPathBySHA256: [String: String] = [:]
       var totalBytes: UInt64 = 0
       let maxFallbackBytes = UInt64(SwiftFirmwareArchiveBuilder.defaultMaxFallbackBytes)
 
@@ -998,6 +1360,18 @@
           )
         }
         guard let payload = members[rawName] else { continue }
+        let digest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        if let canonicalTarget = canonicalPathBySHA256[digest] {
+          do {
+            try writer.addHardlink(path: normalized, target: canonicalTarget, mode: 0o644)
+          } catch {
+            throw parserFailure(
+              code: "invalid_firmware_output",
+              message: "failed to add fallback tar hardlink \(normalized): \(error)"
+            )
+          }
+          continue
+        }
         let payloadLen = UInt64(payload.count)
         guard payloadLen <= maxFallbackBytes - totalBytes else {
           throw parserFailure(
@@ -1014,10 +1388,18 @@
             message: "failed to add fallback tar entry \(normalized): \(error)"
           )
         }
+        canonicalPathBySHA256[digest] = normalized
       }
 
+      let tarData = writer.finalize()
+      guard UInt64(tarData.count) <= maxFallbackBytes else {
+        throw parserFailure(
+          code: "invalid_firmware_output",
+          message: "fallback archive size limit exceeded"
+        )
+      }
       do {
-        return try SwiftDeterministicGzip.compress(writer.finalize())
+        return try SwiftDeterministicGzip.compress(tarData)
       } catch {
         throw parserFailure(
           code: "invalid_firmware_output",
@@ -1075,6 +1457,56 @@
     private struct FileIdentity: Hashable {
       let dev: dev_t
       let ino: ino_t
+    }
+
+    private func resolveWiFiAliasSubpath(
+      start: String,
+      aliases: [String: String],
+      maxHops: Int = 16
+    ) throws -> String? {
+      var current = start
+      var visited = Set<String>()
+      var hops = 0
+      while true {
+        guard visited.insert(current).inserted else {
+          throw parserFailure(
+            code: "wifi_firmware_failed",
+            message: "Wi-Fi alias cycle detected at \(start)"
+          )
+        }
+        guard let target = aliases[current] else {
+          return current
+        }
+        hops += 1
+        guard hops <= maxHops else {
+          throw parserFailure(
+            code: "wifi_firmware_failed",
+            message: "Wi-Fi alias hop limit exceeded: \(start)"
+          )
+        }
+        var stack = current.split(separator: "/").dropLast().map(String.init)
+        for comp in target.split(separator: "/", omittingEmptySubsequences: false) {
+          if comp.isEmpty || comp == "." { continue }
+          if comp == ".." {
+            guard !stack.isEmpty else {
+              throw parserFailure(
+                code: "wifi_firmware_failed",
+                message: "Wi-Fi alias escapes root: \(start)"
+              )
+            }
+            stack.removeLast()
+          } else {
+            stack.append(String(comp))
+          }
+        }
+        guard !stack.isEmpty else {
+          throw parserFailure(
+            code: "wifi_firmware_failed",
+            message: "Wi-Fi alias resolves to root: \(start)"
+          )
+        }
+        current = stack.joined(separator: "/")
+      }
     }
 
     private func readVerifiedBundleFiles(

@@ -164,7 +164,7 @@
     private var installStartedAt = Date()
     /// The last successfully inspected host, kept so a re-plan that surfaces
     /// an existing install can still name the Mac it refused.
-    private var lastHost: HostDisplay?
+    public private(set) var lastHost: HostDisplay?
     private var lastOmarchyBytes: UInt64?
     private var lastPrepared: (plan: PlanDisplay, update: AssetProgressUpdate)?
     /// The approved plan the engine refused before changing the disk, kept so
@@ -403,9 +403,10 @@
             }
           }
           startPrefetchIfNeeded()
-        case .existingInstallChoice(let options):
+        case .existingInstallChoice(let options, let removable):
           // Never replace, never install alongside: say what was found and
-          // stop. The only way forward is to remove the existing copy first.
+          // stop. Carry the fresh scan's installs and removal eligibility so
+          // the panel wording matches the current layout, not Welcome's scan.
           stopPrefetch()
           guard let host, !options.isEmpty else {
             // A choice without the host context (or without options) has no
@@ -418,7 +419,9 @@
             )
             return
           }
-          phase = .existingInstallRefused(host: host)
+          let updatedHost = host.withExistingInstalls(options, removable: removable)
+          lastHost = updatedHost
+          phase = .existingInstallRefused(host: updatedHost)
         }
       } catch {
         // Even after a size change: the failed page only offers a fresh

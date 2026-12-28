@@ -1,7 +1,7 @@
 #if os(macOS)
   import Darwin
   import Foundation
-  import RecoveryAccountCore
+  @testable import RecoveryAccountCore
   import XCTest
 
   @testable import OmarchyAppleInstallerTrustCore
@@ -244,6 +244,10 @@
       XCTAssertTrue(
         FileManager.default.fileExists(atPath: system.appendingPathComponent("setup").path)
       )
+      let stateDir = system.appendingPathComponent("Aurora/Recovery/State", isDirectory: true)
+      let skipLeftovers = try FileManager.default.contentsOfDirectory(atPath: stateDir.path)
+        .filter { $0.hasPrefix("app-update-") }
+      XCTAssertEqual(skipLeftovers, [], "exact-match skip must remove its app-update snapshot")
 
       // 2. Mode drift ONLY (Info.plist 0o600 vs template 0o644) -> FORCED UPDATE (.modeMismatch)!
       let stagedInfo = system.appendingPathComponent(
@@ -259,6 +263,9 @@
         operations: operations
       )
       XCTAssertEqual(modeOutcome, .replaced(reason: .modeMismatch))
+      let replaceLeftovers = try FileManager.default.contentsOfDirectory(atPath: stateDir.path)
+        .filter { $0.hasPrefix("app-update-") }
+      XCTAssertEqual(replaceLeftovers, [], "replacement must remove its app-update snapshot")
 
       // 3. Modified file inside staged app (same CFBundleShortVersionString = "0.1"!) -> FORCED UPDATE!
       let stagedExec = system.appendingPathComponent(
@@ -326,6 +333,106 @@
           expectedChipID: 0x6000,
           environment: devIDEnvironment,
           operations: operations
+        )
+      )
+    }
+
+    func testStandardMachOHandoffExactMatchSkipAndNeoRejection() throws {
+      let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("handoff-std-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let clientBundle = root.appendingPathComponent("Client.app", isDirectory: true)
+      let template = clientBundle.appendingPathComponent(
+        "Contents/Resources/RecoveryTemplate/\(InstallerProductIdentity.recoveryAppBundleName)",
+        isDirectory: true
+      )
+      let system = root.appendingPathComponent("StubVolume", isDirectory: true)
+      let esp = root.appendingPathComponent("ESP", isDirectory: true)
+      try buildTemplateApp(
+        at: template,
+        executablePayload: "approved-recovery-v2",
+        supportedBootModes: ["raw", "macho-standard", "macho"]
+      )
+      try seedFreshInstall(
+        system: system,
+        esp: esp,
+        template: template,
+        deviceID: "apple,j274",
+        chipID: 0x8103,
+        bootMode: .standard
+      )
+
+      let verifier = PathFilteringBundleVerifier()
+      let m1Ops = makeTestOperations(
+        system: system, deviceID: "apple,j274", chipID: 0x8103, verifier: verifier)
+      let skipOutcome = try RecoveryAccountHandoff.updateRecoveryApp(
+        for: target,
+        clientBundle: clientBundle,
+        expectedDeviceIdentifier: "apple,j274",
+        expectedChipID: 0x8103,
+        environment: devIDEnvironment,
+        operations: m1Ops
+      )
+      XCTAssertEqual(skipOutcome, .skippedExactMatch)
+
+      // Neo (0x8140, apple,j700) must reject macho-standard via shared compatibility rule.
+      let neoOps = makeTestOperations(
+        system: system, deviceID: "apple,j700", chipID: 0x8140, verifier: verifier)
+      XCTAssertThrowsError(
+        try RecoveryAccountHandoff.updateRecoveryApp(
+          for: target,
+          clientBundle: clientBundle,
+          expectedDeviceIdentifier: "apple,j700",
+          expectedChipID: 0x8140,
+          environment: devIDEnvironment,
+          operations: neoOps
+        )
+      )
+
+      // Legacy replacement template (omitting OmarchyRecoveryBootModes) must NOT skip
+      // or overwrite the compatible staged macho-standard Recovery app.
+      let legacyClientBundle = root.appendingPathComponent("LegacyClient.app", isDirectory: true)
+      let legacyTemplate = legacyClientBundle.appendingPathComponent(
+        "Contents/Resources/RecoveryTemplate/\(InstallerProductIdentity.recoveryAppBundleName)",
+        isDirectory: true
+      )
+      try buildTemplateApp(at: legacyTemplate, executablePayload: "legacy-recovery-v1")
+      let legacyAudit = try RecoveryBundleInventory.computeAudit(
+        for: legacyTemplate,
+        options: .init(requiredOwner: geteuid())
+      )
+      let stagedAppURL = system.appendingPathComponent(
+        InstallerProductIdentity.recoveryAppBundleName, isDirectory: true)
+      let eval = RecoveryStagedBundleEvaluator.evaluate(
+        stagedAppURL: stagedAppURL,
+        approvedSourceAudit: legacyAudit,
+        systemURL: system,
+        target: target,
+        signingRequirement: validDevIDRequirement,
+        expectedDeviceIdentifier: "apple,j274",
+        expectedChipID: 0x8103,
+        walkOptions: .init(requiredOwner: geteuid()),
+        signatureVerifier: verifier,
+        protectedRead: m1Ops.protectedRead
+      )
+      XCTAssertEqual(eval, .requiresUpdate(.templateUnsupportedBootMode))
+      XCTAssertThrowsError(
+        try RecoveryAccountHandoff.updateRecoveryApp(
+          for: target,
+          clientBundle: legacyClientBundle,
+          expectedDeviceIdentifier: "apple,j274",
+          expectedChipID: 0x8103,
+          environment: devIDEnvironment,
+          operations: m1Ops
+        )
+      )
+      let stagedExec = stagedAppURL.appendingPathComponent("Contents/MacOS/OmarchyRecovery")
+      XCTAssertEqual(try Data(contentsOf: stagedExec), Data("approved-recovery-v2".utf8))
+      XCTAssertFalse(
+        FileManager.default.fileExists(
+          atPath: system.appendingPathComponent("Aurora/Recovery/AppBackups").path
         )
       )
     }
@@ -517,6 +624,9 @@
       )
       XCTAssertEqual(outcome, .skippedExactMatch)
       XCTAssertTrue(fm.fileExists(atPath: markerURL.path))
+      var markerStat = stat()
+      XCTAssertEqual(lstat(markerURL.path, &markerStat), 0)
+      XCTAssertEqual(markerStat.st_mode & 0o777, 0o644)
       XCTAssertFalse(fm.fileExists(atPath: enabledVersionURL.path))
       XCTAssertEqual(try Data(contentsOf: hiddenVersionURL), versionPlist)
       XCTAssertTrue(fm.fileExists(atPath: system.appendingPathComponent("setup").path))
@@ -691,6 +801,14 @@
       )
       XCTAssertEqual(outcome, .skippedExactMatch)
       XCTAssertFalse(fm.fileExists(atPath: pendingURL.path))
+      XCTAssertFalse(
+        fm.fileExists(atPath: snapshotDir.path),
+        "resumeAppUpdate must remove the resumed replacement snapshot directory"
+      )
+      XCTAssertEqual(
+        try fm.contentsOfDirectory(atPath: stateDir.path).filter { $0.hasPrefix("app-update-") },
+        []
+      )
       XCTAssertEqual(
         try Data(contentsOf: destination.appendingPathComponent("Contents/MacOS/OmarchyRecovery")),
         Data("approved-recovery".utf8)
@@ -726,19 +844,213 @@
       )
       XCTAssertEqual(skipResumeOutcome, .skippedExactMatch)
       XCTAssertFalse(fm.fileExists(atPath: pendingURL.path))
+      XCTAssertFalse(
+        fm.fileExists(atPath: skipSnapshotDir.path),
+        "resumeAppUpdate must remove the resumed skip snapshot directory"
+      )
+      XCTAssertEqual(
+        try fm.contentsOfDirectory(atPath: stateDir.path).filter { $0.hasPrefix("app-update-") },
+        []
+      )
       XCTAssertEqual(try Data(contentsOf: markerURL), originalMarker)
+    }
+
+    func testInterruptedAppUpdateReconcilesVolumeBootableOnRollback() throws {
+      let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("handoff-volboot-resume-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let clientBundle = root.appendingPathComponent("Client.app", isDirectory: true)
+      let template = clientBundle.appendingPathComponent(
+        "Contents/Resources/RecoveryTemplate/\(InstallerProductIdentity.recoveryAppBundleName)",
+        isDirectory: true
+      )
+      let system = root.appendingPathComponent("StubVolume", isDirectory: true)
+      let esp = root.appendingPathComponent("ESP", isDirectory: true)
+      try buildTemplateApp(at: template, executablePayload: "approved-recovery")
+      try seedFreshInstall(
+        system: system, esp: esp, template: template, deviceID: "apple,j314s", chipID: 0x6000)
+
+      let fm = FileManager.default
+      let coreServices = system.appendingPathComponent(
+        "System/Library/CoreServices", isDirectory: true)
+      let stateDir = system.appendingPathComponent("Aurora/Recovery/State", isDirectory: true)
+      try fm.createDirectory(at: coreServices, withIntermediateDirectories: true)
+      try fm.createDirectory(at: stateDir, withIntermediateDirectories: true)
+
+      let enabledVersionURL = coreServices.appendingPathComponent("SystemVersion.plist")
+      let hiddenVersionURL = coreServices.appendingPathComponent("SystemVersion-disabled.plist")
+      let markerURL = system.appendingPathComponent(".IAPhysicalMedia")
+      let disabledMarkerURL = system.appendingPathComponent("IAPhysicalMedia-disabled.plist")
+      let versionPlist = try PropertyListSerialization.data(
+        fromPropertyList: [
+          "ProductName": "macOS",
+          "ProductVersion": "14.8.3",
+          "ProductBuildVersion": "23J220",
+        ],
+        format: .xml,
+        options: 0
+      )
+      try fm.moveItem(at: markerURL, to: disabledMarkerURL)
+      try versionPlist.write(to: enabledVersionURL)
+      try JSONSerialization.data(
+        withJSONObject: [
+          "status": "installed",
+          "recoveryAccountRequired": true,
+          "recoveryAccountDeferred": true,
+        ]
+      ).write(to: stateDir.appendingPathComponent("installation.json"))
+
+      // Simulate interruption after deferred re-arm hid SystemVersion.plist and wrote .IAPhysicalMedia.
+      let files = [enabledVersionURL, hiddenVersionURL, markerURL]
+      let snapshotName = "app-update-\(UUID().uuidString)"
+      let snapshotDir = stateDir.appendingPathComponent(snapshotName)
+      _ = try RecoveryFileTransaction(directory: snapshotDir, files: files)
+      try fm.moveItem(at: enabledVersionURL, to: hiddenVersionURL)
+      try fm.copyItem(at: disabledMarkerURL, to: markerURL)
+
+      let pending: [String: Any] = [
+        "target": [
+          "volumeName": target.volumeName,
+          "systemUUID": target.systemUUID,
+          "dataUUID": target.dataUUID,
+          "groupUUID": target.groupUUID,
+          "prebootUUID": target.prebootUUID,
+        ],
+        "snapshot": snapshotName,
+        "originalFiles": files.map(\.path),
+      ]
+      try JSONSerialization.data(withJSONObject: pending).write(
+        to: stateDir.appendingPathComponent("app-update.pending.json"))
+
+      var bootableCalls = [(URL, Bool)]()
+      var operations = makeTestOperations(
+        system: system,
+        deviceID: "apple,j314s",
+        chipID: 0x6000,
+        verifier: PathFilteringBundleVerifier()
+      )
+      operations.reconcileVolumeBootable = { sys in
+        try RecoveryVersionMetadata.reconcileVolumeBootable(
+          system: sys, setBootable: { url, bootable in bootableCalls.append((url, bootable)) })
+      }
+
+      let outcome = try RecoveryAccountHandoff.updateRecoveryApp(
+        for: target,
+        clientBundle: clientBundle,
+        expectedDeviceIdentifier: "apple,j314s",
+        expectedChipID: 0x6000,
+        environment: devIDEnvironment,
+        operations: operations
+      )
+      XCTAssertEqual(outcome, .skippedExactMatch)
+      XCTAssertEqual(bootableCalls.count, 1)
+      XCTAssertEqual(bootableCalls.first?.0, system)
+      XCTAssertEqual(bootableCalls.first?.1, true)
+
+      // Inconsistent rollback state (armed marker + visible SystemVersion.plist) must throw
+      // and preserve app-update.pending.json.
+      let badSnapshotName = "app-update-\(UUID().uuidString)"
+      let badSnapshotDir = stateDir.appendingPathComponent(badSnapshotName)
+      if !fm.fileExists(atPath: markerURL.path) {
+        try fm.copyItem(at: disabledMarkerURL, to: markerURL)
+      }
+      if fm.fileExists(atPath: hiddenVersionURL.path) {
+        try fm.moveItem(at: hiddenVersionURL, to: enabledVersionURL)
+      }
+      _ = try RecoveryFileTransaction(directory: badSnapshotDir, files: files)
+      let pendingURL = stateDir.appendingPathComponent("app-update.pending.json")
+      let badPending: [String: Any] = [
+        "target": [
+          "volumeName": target.volumeName,
+          "systemUUID": target.systemUUID,
+          "dataUUID": target.dataUUID,
+          "groupUUID": target.groupUUID,
+          "prebootUUID": target.prebootUUID,
+        ],
+        "snapshot": badSnapshotName,
+        "originalFiles": files.map(\.path),
+      ]
+      try JSONSerialization.data(withJSONObject: badPending).write(to: pendingURL)
+      XCTAssertThrowsError(
+        try RecoveryAccountHandoff.updateRecoveryApp(
+          for: target,
+          clientBundle: clientBundle,
+          expectedDeviceIdentifier: "apple,j314s",
+          expectedChipID: 0x6000,
+          environment: devIDEnvironment,
+          operations: operations
+        )
+      )
+      XCTAssertTrue(fm.fileExists(atPath: pendingURL.path))
+    }
+
+    func testNonDeferredExisting0600MarkerIsNormalizedTo0644() throws {
+      let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("handoff-0644-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let clientBundle = root.appendingPathComponent("Client.app", isDirectory: true)
+      let template = clientBundle.appendingPathComponent(
+        "Contents/Resources/RecoveryTemplate/\(InstallerProductIdentity.recoveryAppBundleName)",
+        isDirectory: true
+      )
+      let system = root.appendingPathComponent("StubVolume", isDirectory: true)
+      let esp = root.appendingPathComponent("ESP", isDirectory: true)
+      try buildTemplateApp(at: template, executablePayload: "approved-recovery")
+      try seedFreshInstall(
+        system: system, esp: esp, template: template, deviceID: "apple,j314s", chipID: 0x6000)
+
+      let fm = FileManager.default
+      let coreServices = system.appendingPathComponent(
+        "System/Library/CoreServices", isDirectory: true)
+      try fm.createDirectory(at: coreServices, withIntermediateDirectories: true)
+      let versionPlist = try PropertyListSerialization.data(
+        fromPropertyList: [
+          "ProductName": "macOS",
+          "ProductVersion": "14.8.3",
+          "ProductBuildVersion": "23J220",
+        ],
+        format: .xml,
+        options: 0
+      )
+      try versionPlist.write(to: coreServices.appendingPathComponent("SystemVersion.plist"))
+      let markerURL = system.appendingPathComponent(".IAPhysicalMedia")
+      XCTAssertEqual(Darwin.chmod(markerURL.path, 0o600), 0)
+
+      let operations = makeTestOperations(
+        system: system, deviceID: "apple,j314s", chipID: 0x6000,
+        verifier: PathFilteringBundleVerifier())
+      let outcome = try RecoveryAccountHandoff.updateRecoveryApp(
+        for: target,
+        clientBundle: clientBundle,
+        expectedDeviceIdentifier: "apple,j314s",
+        expectedChipID: 0x6000,
+        environment: devIDEnvironment,
+        operations: operations
+      )
+      XCTAssertEqual(outcome, .skippedExactMatch)
+      var markerStat = stat()
+      XCTAssertEqual(lstat(markerURL.path, &markerStat), 0)
+      XCTAssertEqual(markerStat.st_mode & 0o777, 0o644)
     }
 
     // MARK: - Helpers
 
-    private func buildTemplateApp(at appURL: URL, executablePayload: String) throws {
+    private func buildTemplateApp(
+      at appURL: URL,
+      executablePayload: String,
+      supportedBootModes: [String]? = nil
+    ) throws {
       let fm = FileManager.default
       try fm.createDirectory(
         at: appURL.appendingPathComponent("Contents/MacOS"),
         withIntermediateDirectories: true,
         attributes: [.posixPermissions: 0o755]
       )
-      let info: [String: Any] = [
+      var info: [String: Any] = [
         "CFBundleExecutable": "OmarchyRecovery",
         "CFBundleIdentifier": RecoveryTemplateIdentity.identifier,
         "CFBundleShortVersionString": "0.1",
@@ -746,6 +1058,9 @@
         "OmarchyRecoveryBuildMode": "recovery",
         "OmarchyRecoveryDataLayout": "external-install-data-v1",
       ]
+      if let supportedBootModes {
+        info[RecoveryBundleInventory.bootModesInfoPlistKey] = supportedBootModes
+      }
       let infoURL = appURL.appendingPathComponent("Contents/Info.plist")
       try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
         .write(to: infoURL)
@@ -760,7 +1075,8 @@
       esp: URL,
       template: URL,
       deviceID: String,
-      chipID: UInt32
+      chipID: UInt32,
+      bootMode: RecoveryBootMode = .raw
     ) throws {
       let fm = FileManager.default
       try fm.createDirectory(
@@ -846,7 +1162,7 @@
           target: target,
           espUUID: espUUID,
           deviceIdentifier: deviceID,
-          bootMode: .raw,
+          bootMode: bootMode,
           systemVolumeURL: system,
           espMountURL: esp,
           bootObjectURL: system.appendingPathComponent("boot.bin"),
@@ -902,6 +1218,7 @@
             try RecoveryVersionMetadata.validate(data)
           }
         },
+        reconcileVolumeBootable: { _ in },
         hostFirmwareIdentity: { (deviceID, chipID) },
         walkOptions: .init(
           requiredOwner: nil,

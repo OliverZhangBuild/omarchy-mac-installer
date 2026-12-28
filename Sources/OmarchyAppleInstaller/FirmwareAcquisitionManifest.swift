@@ -76,6 +76,7 @@
     public let maxRecoveryInputsBytes: UInt64
     public let maxIPSWInputsBytes: UInt64
     public let maxInstalledSystemWiFiBytes: UInt64
+    public let maxWiFiAliasCount: Int
     public let maxTotalBundleBytes: UInt64
 
     /// Default production bounds across M1–M5 and Neo Macs.
@@ -89,6 +90,7 @@
       maxRecoveryInputsBytes: 512 * 1_024 * 1_024,
       maxIPSWInputsBytes: 512 * 1_024 * 1_024,
       maxInstalledSystemWiFiBytes: 256 * 1_024 * 1_024,
+      maxWiFiAliasCount: 8_192,
       maxTotalBundleBytes: 1_073_741_824
     )
 
@@ -102,6 +104,7 @@
       maxRecoveryInputsBytes: UInt64 = 512 * 1_024 * 1_024,
       maxIPSWInputsBytes: UInt64 = 512 * 1_024 * 1_024,
       maxInstalledSystemWiFiBytes: UInt64 = 256 * 1_024 * 1_024,
+      maxWiFiAliasCount: Int = 8_192,
       maxTotalBundleBytes: UInt64 = 1_073_741_824
     ) {
       self.maxManifestBytes = maxManifestBytes
@@ -113,6 +116,7 @@
       self.maxRecoveryInputsBytes = maxRecoveryInputsBytes
       self.maxIPSWInputsBytes = maxIPSWInputsBytes
       self.maxInstalledSystemWiFiBytes = maxInstalledSystemWiFiBytes
+      self.maxWiFiAliasCount = maxWiFiAliasCount
       self.maxTotalBundleBytes = maxTotalBundleBytes
     }
 
@@ -251,6 +255,10 @@
     public let trustObject: FirmwareCapturedFile?
     public let trustObjectCurrent: FirmwareCapturedFile?
     public let hmcaRecords: [FirmwareCapturedFile]
+    public let bwclRecord: FirmwareCapturedFile?
+    public let adclRecord: FirmwareCapturedFile?
+    public let dcfgRecord: FirmwareCapturedFile?
+    public let gpcdRecord: FirmwareCapturedFile?
 
     enum CodingKeys: String, CaseIterable, CodingKey {
       case mesaCalibrationRecord = "mesa_calibration_record"
@@ -258,6 +266,10 @@
       case trustObject = "trust_object"
       case trustObjectCurrent = "trust_object_current"
       case hmcaRecords = "hmca_records"
+      case bwclRecord = "bwcl_record"
+      case adclRecord = "adcl_record"
+      case dcfgRecord = "dcfg_record"
+      case gpcdRecord = "gpcd_record"
     }
 
     public init(
@@ -265,13 +277,21 @@
       sealRecord: FirmwareCapturedFile? = nil,
       trustObject: FirmwareCapturedFile? = nil,
       trustObjectCurrent: FirmwareCapturedFile? = nil,
-      hmcaRecords: [FirmwareCapturedFile] = []
+      hmcaRecords: [FirmwareCapturedFile] = [],
+      bwclRecord: FirmwareCapturedFile? = nil,
+      adclRecord: FirmwareCapturedFile? = nil,
+      dcfgRecord: FirmwareCapturedFile? = nil,
+      gpcdRecord: FirmwareCapturedFile? = nil
     ) {
       self.mesaCalibrationRecord = mesaCalibrationRecord
       self.sealRecord = sealRecord
       self.trustObject = trustObject
       self.trustObjectCurrent = trustObjectCurrent
       self.hmcaRecords = hmcaRecords
+      self.bwclRecord = bwclRecord
+      self.adclRecord = adclRecord
+      self.dcfgRecord = dcfgRecord
+      self.gpcdRecord = gpcdRecord
     }
 
     public init(from decoder: any Decoder) throws {
@@ -306,6 +326,43 @@
         context: "isc_factory"
       )
       hmcaRecords = try container.decode([FirmwareCapturedFile].self, forKey: .hmcaRecords)
+      bwclRecord = try StrictJSONKeyValidator.decodeOptionalNoNull(
+        FirmwareCapturedFile.self,
+        from: container,
+        forKey: .bwclRecord,
+        context: "isc_factory"
+      )
+      adclRecord = try StrictJSONKeyValidator.decodeOptionalNoNull(
+        FirmwareCapturedFile.self,
+        from: container,
+        forKey: .adclRecord,
+        context: "isc_factory"
+      )
+      dcfgRecord = try StrictJSONKeyValidator.decodeOptionalNoNull(
+        FirmwareCapturedFile.self,
+        from: container,
+        forKey: .dcfgRecord,
+        context: "isc_factory"
+      )
+      gpcdRecord = try StrictJSONKeyValidator.decodeOptionalNoNull(
+        FirmwareCapturedFile.self,
+        from: container,
+        forKey: .gpcdRecord,
+        context: "isc_factory"
+      )
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encodeIfPresent(mesaCalibrationRecord, forKey: .mesaCalibrationRecord)
+      try container.encodeIfPresent(sealRecord, forKey: .sealRecord)
+      try container.encodeIfPresent(trustObject, forKey: .trustObject)
+      try container.encodeIfPresent(trustObjectCurrent, forKey: .trustObjectCurrent)
+      try container.encode(hmcaRecords, forKey: .hmcaRecords)
+      try container.encodeIfPresent(bwclRecord, forKey: .bwclRecord)
+      try container.encodeIfPresent(adclRecord, forKey: .adclRecord)
+      try container.encodeIfPresent(dcfgRecord, forKey: .dcfgRecord)
+      try container.encodeIfPresent(gpcdRecord, forKey: .gpcdRecord)
     }
 
     public var allFiles: [FirmwareCapturedFile] {
@@ -315,6 +372,10 @@
       if let trustObject { list.append(trustObject) }
       if let trustObjectCurrent { list.append(trustObjectCurrent) }
       list.append(contentsOf: hmcaRecords)
+      if let bwclRecord { list.append(bwclRecord) }
+      if let adclRecord { list.append(adclRecord) }
+      if let dcfgRecord { list.append(dcfgRecord) }
+      if let gpcdRecord { list.append(gpcdRecord) }
       return list
     }
   }
@@ -411,6 +472,7 @@
   /// `appleh16camerad`, multitouch, kernel, ALS, and ASMedia).
   public struct RecoveryInputsCaptureSection: Codable, Equatable, Sendable {
     public let wifiFiles: [FirmwareCapturedFile]
+    public let wifiAliases: [String: String]
     public let bluetoothFiles: [FirmwareCapturedFile]
     public let cameraDaemons: [FirmwareCapturedFile]
     public let multitouchFiles: [FirmwareCapturedFile]
@@ -420,6 +482,7 @@
 
     enum CodingKeys: String, CaseIterable, CodingKey {
       case wifiFiles = "wifi_files"
+      case wifiAliases = "wifi_aliases"
       case bluetoothFiles = "bluetooth_files"
       case cameraDaemons = "camera_daemons"
       case multitouchFiles = "multitouch_files"
@@ -430,6 +493,7 @@
 
     public init(
       wifiFiles: [FirmwareCapturedFile] = [],
+      wifiAliases: [String: String] = [:],
       bluetoothFiles: [FirmwareCapturedFile] = [],
       cameraDaemons: [FirmwareCapturedFile] = [],
       multitouchFiles: [FirmwareCapturedFile] = [],
@@ -438,6 +502,7 @@
       asmediaFiles: [FirmwareCapturedFile] = []
     ) {
       self.wifiFiles = wifiFiles
+      self.wifiAliases = wifiAliases
       self.bluetoothFiles = bluetoothFiles
       self.cameraDaemons = cameraDaemons
       self.multitouchFiles = multitouchFiles
@@ -454,12 +519,33 @@
       )
       let container = try decoder.container(keyedBy: CodingKeys.self)
       wifiFiles = try container.decode([FirmwareCapturedFile].self, forKey: .wifiFiles)
+      wifiAliases =
+        try StrictJSONKeyValidator.decodeOptionalNoNull(
+          [String: String].self,
+          from: container,
+          forKey: .wifiAliases,
+          context: "recovery_inputs"
+        ) ?? [:]
       bluetoothFiles = try container.decode([FirmwareCapturedFile].self, forKey: .bluetoothFiles)
       cameraDaemons = try container.decode([FirmwareCapturedFile].self, forKey: .cameraDaemons)
       multitouchFiles = try container.decode([FirmwareCapturedFile].self, forKey: .multitouchFiles)
       kernelFiles = try container.decode([FirmwareCapturedFile].self, forKey: .kernelFiles)
       alsFiles = try container.decode([FirmwareCapturedFile].self, forKey: .alsFiles)
       asmediaFiles = try container.decode([FirmwareCapturedFile].self, forKey: .asmediaFiles)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(wifiFiles, forKey: .wifiFiles)
+      if !wifiAliases.isEmpty {
+        try container.encode(wifiAliases, forKey: .wifiAliases)
+      }
+      try container.encode(bluetoothFiles, forKey: .bluetoothFiles)
+      try container.encode(cameraDaemons, forKey: .cameraDaemons)
+      try container.encode(multitouchFiles, forKey: .multitouchFiles)
+      try container.encode(kernelFiles, forKey: .kernelFiles)
+      try container.encode(alsFiles, forKey: .alsFiles)
+      try container.encode(asmediaFiles, forKey: .asmediaFiles)
     }
 
     public var allFiles: [FirmwareCapturedFile] {
@@ -489,21 +575,45 @@
     public let fudFirmwareFiles: [FirmwareCapturedFile]
     public let kernelcache: FirmwareCapturedFile?
     public let pinnedRadio25G83Files: [FirmwareCapturedFile]
+    public let audioTuningFiles: [FirmwareCapturedFile]
+    public let displayCalibrationFiles: [FirmwareCapturedFile]
+    public let displayVendorCalibration: FirmwareCapturedFile?
+    public let ispANEFile: FirmwareCapturedFile?
+    public let centauriFiles: [FirmwareCapturedFile]
+    public let touchscreenFirmware: FirmwareCapturedFile?
 
     enum CodingKeys: String, CaseIterable, CodingKey {
       case fudFirmwareFiles = "fud_firmware_files"
       case kernelcache = "kernelcache"
       case pinnedRadio25G83Files = "pinned_radio_25g83_files"
+      case audioTuningFiles = "audio_tuning_files"
+      case displayCalibrationFiles = "display_calibration_files"
+      case displayVendorCalibration = "display_vendor_calibration"
+      case ispANEFile = "isp_ane_file"
+      case centauriFiles = "centauri_files"
+      case touchscreenFirmware = "touchscreen_firmware"
     }
 
     public init(
       fudFirmwareFiles: [FirmwareCapturedFile] = [],
       kernelcache: FirmwareCapturedFile? = nil,
-      pinnedRadio25G83Files: [FirmwareCapturedFile] = []
+      pinnedRadio25G83Files: [FirmwareCapturedFile] = [],
+      audioTuningFiles: [FirmwareCapturedFile] = [],
+      displayCalibrationFiles: [FirmwareCapturedFile] = [],
+      displayVendorCalibration: FirmwareCapturedFile? = nil,
+      ispANEFile: FirmwareCapturedFile? = nil,
+      centauriFiles: [FirmwareCapturedFile] = [],
+      touchscreenFirmware: FirmwareCapturedFile? = nil
     ) {
       self.fudFirmwareFiles = fudFirmwareFiles
       self.kernelcache = kernelcache
       self.pinnedRadio25G83Files = pinnedRadio25G83Files
+      self.audioTuningFiles = audioTuningFiles
+      self.displayCalibrationFiles = displayCalibrationFiles
+      self.displayVendorCalibration = displayVendorCalibration
+      self.ispANEFile = ispANEFile
+      self.centauriFiles = centauriFiles
+      self.touchscreenFirmware = touchscreenFirmware
     }
 
     public init(from decoder: any Decoder) throws {
@@ -527,12 +637,76 @@
         [FirmwareCapturedFile].self,
         forKey: .pinnedRadio25G83Files
       )
+      audioTuningFiles =
+        try StrictJSONKeyValidator.decodeOptionalNoNull(
+          [FirmwareCapturedFile].self,
+          from: container,
+          forKey: .audioTuningFiles,
+          context: "ipsw_inputs"
+        ) ?? []
+      displayCalibrationFiles =
+        try StrictJSONKeyValidator.decodeOptionalNoNull(
+          [FirmwareCapturedFile].self,
+          from: container,
+          forKey: .displayCalibrationFiles,
+          context: "ipsw_inputs"
+        ) ?? []
+      displayVendorCalibration = try StrictJSONKeyValidator.decodeOptionalNoNull(
+        FirmwareCapturedFile.self,
+        from: container,
+        forKey: .displayVendorCalibration,
+        context: "ipsw_inputs"
+      )
+      ispANEFile = try StrictJSONKeyValidator.decodeOptionalNoNull(
+        FirmwareCapturedFile.self,
+        from: container,
+        forKey: .ispANEFile,
+        context: "ipsw_inputs"
+      )
+      centauriFiles =
+        try StrictJSONKeyValidator.decodeOptionalNoNull(
+          [FirmwareCapturedFile].self,
+          from: container,
+          forKey: .centauriFiles,
+          context: "ipsw_inputs"
+        ) ?? []
+      touchscreenFirmware = try StrictJSONKeyValidator.decodeOptionalNoNull(
+        FirmwareCapturedFile.self,
+        from: container,
+        forKey: .touchscreenFirmware,
+        context: "ipsw_inputs"
+      )
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(fudFirmwareFiles, forKey: .fudFirmwareFiles)
+      try container.encodeIfPresent(kernelcache, forKey: .kernelcache)
+      try container.encode(pinnedRadio25G83Files, forKey: .pinnedRadio25G83Files)
+      if !audioTuningFiles.isEmpty {
+        try container.encode(audioTuningFiles, forKey: .audioTuningFiles)
+      }
+      if !displayCalibrationFiles.isEmpty {
+        try container.encode(displayCalibrationFiles, forKey: .displayCalibrationFiles)
+      }
+      try container.encodeIfPresent(displayVendorCalibration, forKey: .displayVendorCalibration)
+      try container.encodeIfPresent(ispANEFile, forKey: .ispANEFile)
+      if !centauriFiles.isEmpty {
+        try container.encode(centauriFiles, forKey: .centauriFiles)
+      }
+      try container.encodeIfPresent(touchscreenFirmware, forKey: .touchscreenFirmware)
     }
 
     public var allFiles: [FirmwareCapturedFile] {
       var list = fudFirmwareFiles
       if let kernelcache { list.append(kernelcache) }
       list.append(contentsOf: pinnedRadio25G83Files)
+      list.append(contentsOf: audioTuningFiles)
+      list.append(contentsOf: displayCalibrationFiles)
+      if let displayVendorCalibration { list.append(displayVendorCalibration) }
+      if let ispANEFile { list.append(ispANEFile) }
+      list.append(contentsOf: centauriFiles)
+      if let touchscreenFirmware { list.append(touchscreenFirmware) }
       return list
     }
   }
@@ -543,18 +717,22 @@
   public struct InstalledSystemWiFiCaptureSection: Codable, Equatable, Sendable {
     public let sourceVolumeReadOnly: Bool
     public let files: [FirmwareCapturedFile]
+    public let wifiAliases: [String: String]
 
     enum CodingKeys: String, CaseIterable, CodingKey {
       case sourceVolumeReadOnly = "source_volume_read_only"
       case files = "files"
+      case wifiAliases = "wifi_aliases"
     }
 
     public init(
       sourceVolumeReadOnly: Bool = false,
-      files: [FirmwareCapturedFile] = []
+      files: [FirmwareCapturedFile] = [],
+      wifiAliases: [String: String] = [:]
     ) {
       self.sourceVolumeReadOnly = sourceVolumeReadOnly
       self.files = files
+      self.wifiAliases = wifiAliases
     }
 
     public init(from decoder: any Decoder) throws {
@@ -566,6 +744,22 @@
       let container = try decoder.container(keyedBy: CodingKeys.self)
       sourceVolumeReadOnly = try container.decode(Bool.self, forKey: .sourceVolumeReadOnly)
       files = try container.decode([FirmwareCapturedFile].self, forKey: .files)
+      wifiAliases =
+        try StrictJSONKeyValidator.decodeOptionalNoNull(
+          [String: String].self,
+          from: container,
+          forKey: .wifiAliases,
+          context: "installed_system_wifi"
+        ) ?? [:]
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(sourceVolumeReadOnly, forKey: .sourceVolumeReadOnly)
+      try container.encode(files, forKey: .files)
+      if !wifiAliases.isEmpty {
+        try container.encode(wifiAliases, forKey: .wifiAliases)
+      }
     }
   }
 
@@ -598,6 +792,8 @@
     case emptyCapturedFile(String)
     case trustObjectMismatch(String)
     case nonReadOnlySystemWiFiSource
+    case wifiAliasCountExceeded(section: String, count: Int, limit: Int)
+    case invalidWiFiAlias(section: String, alias: String, target: String, detail: String)
     case fileCountExceeded(count: Int, limit: Int)
     case categoryByteLimitExceeded(category: FirmwareCaptureCategory, bytes: UInt64, limit: UInt64)
     case totalByteLimitExceeded(bytes: UInt64, limit: UInt64)
@@ -722,6 +918,94 @@
       return Dictionary(uniqueKeysWithValues: entries.map { ($0.relativeSubpath, $0) })
     }()
 
+    /// Authoritative Apple 26B123 (macOS 27.2) Neo MT7932 radio file pins derived
+    /// from `Sources/OmarchyFirmwareRecipes/Resources/j700-26B123-ranges.json`
+    /// (13 files, explicitly excluding `camera/appleh16camerad`).
+    public static let authoritative26B123RadioPins: [String: PinnedRadio25G83Pin] = {
+      let entries: [PinnedRadio25G83Pin] = [
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_W7932_2.bin",
+          sizeBytes: 1_190_852,
+          sha256: "b49f3089925ce42b916e43799e3c71d6f0b376b8c271cac642a58083ebf8d0df"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_WIFI_MT7932_patch_mcu_1_2_hdr.bin",
+          sizeBytes: 33_568,
+          sha256: "ed4ff92f104f904bb4f2b2b4bf82762b92408d8f07ac95336f6ea77aa7c7e7b9"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_PPR_MT7932.bin",
+          sizeBytes: 412,
+          sha256: "5b3193034aed2b73be88dc8074699992a04c0e450d051d52af44489093b9b1e8"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_wifi.cfg",
+          sizeBytes: 1_711,
+          sha256: "a5ecba66ff85201406b762460f38ecfc29d5cc6e8a94c64db6795e2fe817842e"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_db.dat",
+          sizeBytes: 140_412,
+          sha256: "a2dbccb78b5fc6c75acd94cf020e8e4323a9696fa35762c10bdc4b0492fe819f"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_TxPwrLimit6G_MT79x1.dat",
+          sizeBytes: 16_082_295,
+          sha256: "e774fd68c2b4bebfce5d729e63d3ece6513ca65a7350658ea5a0c6d63859cdab"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_TxPwrLimit_MT79x1.dat",
+          sizeBytes: 20_104_839,
+          sha256: "03ee51df5231d131c1976f1d2ea7f81a1396988e63a132a318a9893e8ef5ec38"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_TxPwrLimit_SAR.dat",
+          sizeBytes: 153_930,
+          sha256: "d8dc9dfff2ad2d1ddf301d892e60c93f476603992f71de9e742194a395ca850d"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_TxPwrLimit_2gCommonPath.dat",
+          sizeBytes: 48_957,
+          sha256: "43185e334cb074b9c89b71aa6440d5d22cc45e9d8dc1fdc66c8a4933f2376b6c"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_TxPwrLimit_SDB.dat",
+          sizeBytes: 1_119,
+          sha256: "042906f4b23f05d82f211549b22f195a57d3437b137009fda0a0e40935abbfd0"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "bluetooth/MT7932B0_OS_TypeB_0.1.44.0_241001003711.bin",
+          sizeBytes: 603_360,
+          sha256: "01cce2cbcdaf712d0f44472260e4cf1cf129f3abf4be60c035b26a8cf2f7f76e"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "bluetooth/MT7932B1_OS_TypeB_2.0.177.0_260706180356.bin",
+          sizeBytes: 614_432,
+          sha256: "fcbb298658b7c97d6910e612cc33e41fd88967dedbdc9b1721b00124b61f9f68"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "bluetooth/MT7932_PTB_IzubaA_0.1.0.0_20251021141303.ptx",
+          sizeBytes: 198,
+          sha256: "2d50c3e4f703f9705c39d050808f33232a5fe3b616e0f3b1444c8b30851656e7"
+        ),
+      ]
+      return Dictionary(uniqueKeysWithValues: entries.map { ($0.relativeSubpath, $0) })
+    }()
+
+    /// Selects the single authoritative pin map matching a Neo radio file set
+    /// (`25G83` vs `26B123`), preventing cross-build mixing.
+    public static func selectNeoRadioPinMap(
+      forSubpaths subpaths: [String],
+      default25G83Pins: [String: PinnedRadio25G83Pin]
+    ) -> (build: String, pins: [String: PinnedRadio25G83Pin]) {
+      if subpaths.contains("sunrise/IZUBA_TxPwrLimit6G_MT79x1.dat")
+        || subpaths.contains("bluetooth/MT7932B1_OS_TypeB_2.0.177.0_260706180356.bin")
+      {
+        return ("26B123", authoritative26B123RadioPins)
+      }
+      return ("25G83", default25G83Pins)
+    }
+
     public let schemaVersion: Int
     public let host: FirmwareHostMetadata
     public let iscFactory: ISCFactoryCaptureSection
@@ -812,7 +1096,9 @@
       }
       try Self.validateHostMetadata(host)
 
-      if !installedSystemWiFi.files.isEmpty && !installedSystemWiFi.sourceVolumeReadOnly {
+      if (!installedSystemWiFi.files.isEmpty || !installedSystemWiFi.wifiAliases.isEmpty)
+        && !installedSystemWiFi.sourceVolumeReadOnly
+      {
         throw FirmwareAcquisitionManifestError.nonReadOnlySystemWiFiSource
       }
 
@@ -978,6 +1264,30 @@
           hmca,
           expectedCategory: .iscFactory,
           maxFileBytes: limits.maxFactoryMetadataFileBytes
+        )
+      }
+
+      let wave2FactorySpecs: [(FirmwareCapturedFile?, String, String)] = [
+        (iscFactory.bwclRecord, "BWCl-", "isc_factory.bwcl_record"),
+        (iscFactory.adclRecord, "ADCL-", "isc_factory.adcl_record"),
+        (iscFactory.dcfgRecord, "dCfg-", "isc_factory.dcfg_record"),
+        (iscFactory.gpcdRecord, "GpCD-", "isc_factory.gpcd_record"),
+      ]
+      for (entry, prefix, sectionName) in wave2FactorySpecs {
+        guard let file = entry else { continue }
+        let base = Self.basename(of: file.relativePath)
+        guard file.relativePath == "isc_factory/factory/\(base)",
+          Self.isAllowlistedWave2FactoryName(base, prefix: prefix)
+        else {
+          throw FirmwareAcquisitionManifestError.disallowedFileInSection(
+            section: sectionName,
+            path: file.relativePath
+          )
+        }
+        try record(
+          file,
+          expectedCategory: .iscFactory,
+          maxFileBytes: UInt64(DisplayCalibrationFirmware.maximumRecordBytes)
         )
       }
 
@@ -1149,6 +1459,14 @@
           maxFileBytes: Self.maxKernelFileBytes
         )
       }
+      let neoSubpaths = ipswInputs.pinnedRadio25G83Files.compactMap { file -> String? in
+        guard file.relativePath.hasPrefix("ipsw_inputs/radio_25g83/") else { return nil }
+        return String(file.relativePath.dropFirst("ipsw_inputs/radio_25g83/".count))
+      }
+      let (neoBuild, activeNeoPins) = Self.selectNeoRadioPinMap(
+        forSubpaths: neoSubpaths,
+        default25G83Pins: pinned25G83RadioPins
+      )
       for file in ipswInputs.pinnedRadio25G83Files {
         guard Self.isAllowlistedPinned25G83RelativePath(file.relativePath) else {
           throw FirmwareAcquisitionManifestError.disallowedFileInSection(
@@ -1157,25 +1475,165 @@
           )
         }
         let subpath = String(file.relativePath.dropFirst("ipsw_inputs/radio_25g83/".count))
-        guard let pin = pinned25G83RadioPins[subpath] else {
+        guard let pin = activeNeoPins[subpath] else {
           throw FirmwareAcquisitionManifestError.unpinned25G83RadioFile(
             path: file.relativePath,
-            detail: "not in pinned Apple 25G83 radio inventory"
+            detail: "not in pinned Apple \(neoBuild) radio inventory"
           )
         }
         guard file.sizeBytes == pin.sizeBytes else {
           throw FirmwareAcquisitionManifestError.unpinned25G83RadioFile(
             path: file.relativePath,
-            detail: "size \(file.sizeBytes) does not match pinned 25G83 size \(pin.sizeBytes)"
+            detail: "size \(file.sizeBytes) does not match pinned \(neoBuild) size \(pin.sizeBytes)"
           )
         }
         guard file.sha256 == pin.sha256 else {
           throw FirmwareAcquisitionManifestError.unpinned25G83RadioFile(
             path: file.relativePath,
-            detail: "sha256 does not match pinned 25G83 digest"
+            detail: "sha256 does not match pinned \(neoBuild) digest"
           )
         }
         try record(file, expectedCategory: .ipswInput)
+      }
+
+      if !ipswInputs.audioTuningFiles.isEmpty {
+        guard ipswInputs.audioTuningFiles.count <= NativeAudioTuningInputs.maximumFiles else {
+          throw FirmwareAcquisitionManifestError.fileCountExceeded(
+            count: ipswInputs.audioTuningFiles.count,
+            limit: NativeAudioTuningInputs.maximumFiles
+          )
+        }
+        var audioBytes: UInt64 = 0
+        var audioPaths = Set<String>()
+        for file in ipswInputs.audioTuningFiles {
+          guard Self.isAllowlistedAudioTuningRelativePath(file.relativePath) else {
+            throw FirmwareAcquisitionManifestError.disallowedFileInSection(
+              section: "ipsw_inputs.audio_tuning_files",
+              path: file.relativePath
+            )
+          }
+          let (sum, overflow) = audioBytes.addingReportingOverflow(file.sizeBytes)
+          if overflow || sum > UInt64(NativeAudioTuningInputs.maximumBytes) {
+            throw FirmwareAcquisitionManifestError.categoryByteLimitExceeded(
+              category: .ipswInput,
+              bytes: overflow ? UInt64.max : sum,
+              limit: UInt64(NativeAudioTuningInputs.maximumBytes)
+            )
+          }
+          audioBytes = sum
+          audioPaths.insert(file.relativePath)
+          try record(file, expectedCategory: .ipswInput)
+        }
+        let requiredAudio: Set<String> = [
+          "ipsw_inputs/audio_tuning/\(NativeAudioTuningInputs.manifestName)",
+          "ipsw_inputs/audio_tuning/\(NativeLSM2Lattice.bundleName)",
+          "ipsw_inputs/audio_tuning/\(NativeAudioTuningInputs.databaseName)",
+        ]
+        guard requiredAudio.isSubset(of: audioPaths),
+          audioPaths.contains(where: {
+            $0.hasPrefix("ipsw_inputs/audio_tuning/Config/AID") && $0.hasSuffix(".plist")
+          })
+        else {
+          throw FirmwareAcquisitionManifestError.disallowedFileInSection(
+            section: "ipsw_inputs.audio_tuning_files",
+            path: requiredAudio.subtracting(audioPaths).sorted().first ?? "Config/AID*.plist"
+          )
+        }
+      }
+
+      if !ipswInputs.displayCalibrationFiles.isEmpty {
+        guard
+          ipswInputs.displayCalibrationFiles.count <= NativeDisplayCalibrationInputs.maximumFiles
+        else {
+          throw FirmwareAcquisitionManifestError.fileCountExceeded(
+            count: ipswInputs.displayCalibrationFiles.count,
+            limit: NativeDisplayCalibrationInputs.maximumFiles
+          )
+        }
+        var displayBytes: UInt64 = 0
+        for file in ipswInputs.displayCalibrationFiles {
+          guard Self.isAllowlistedDisplayCalibrationRelativePath(file.relativePath) else {
+            throw FirmwareAcquisitionManifestError.disallowedFileInSection(
+              section: "ipsw_inputs.display_calibration_files",
+              path: file.relativePath
+            )
+          }
+          let (sum, overflow) = displayBytes.addingReportingOverflow(file.sizeBytes)
+          if overflow || sum > UInt64(NativeDisplayCalibrationInputs.maximumTotalBytes) {
+            throw FirmwareAcquisitionManifestError.categoryByteLimitExceeded(
+              category: .ipswInput,
+              bytes: overflow ? UInt64.max : sum,
+              limit: UInt64(NativeDisplayCalibrationInputs.maximumTotalBytes)
+            )
+          }
+          displayBytes = sum
+          try record(
+            file,
+            expectedCategory: .ipswInput,
+            maxFileBytes: UInt64(DisplayCalibrationFirmware.maximumRecordBytes)
+          )
+        }
+      }
+
+      if let dven = ipswInputs.displayVendorCalibration {
+        guard dven.relativePath == "ipsw_inputs/display_calibration/dven.im4p" else {
+          throw FirmwareAcquisitionManifestError.disallowedFileInSection(
+            section: "ipsw_inputs.display_vendor_calibration",
+            path: dven.relativePath
+          )
+        }
+        try record(
+          dven,
+          expectedCategory: .ipswInput,
+          maxFileBytes: UInt64(DisplayCalibrationFirmware.maximumRecordBytes)
+        )
+      }
+
+      if let ispANE = ipswInputs.ispANEFile {
+        guard ispANE.relativePath == "ipsw_inputs/isp_ane/ispane.afpp" else {
+          throw FirmwareAcquisitionManifestError.disallowedFileInSection(
+            section: "ipsw_inputs.isp_ane_file",
+            path: ispANE.relativePath
+          )
+        }
+        try record(
+          ispANE,
+          expectedCategory: .ipswInput,
+          maxFileBytes: UInt64(NativeISPANEInputs.maximumBytes)
+        )
+      }
+
+      if !ipswInputs.centauriFiles.isEmpty {
+        let expectedTicket = "ipsw_inputs/centauri/centauri.\(host.deviceClass).im4m"
+        let expectedSet: Set<String> = ["ipsw_inputs/centauri/ftab.bin", expectedTicket]
+        let actualSet = Set(ipswInputs.centauriFiles.map(\.relativePath))
+        guard ipswInputs.centauriFiles.count == 2, actualSet == expectedSet else {
+          throw FirmwareAcquisitionManifestError.disallowedFileInSection(
+            section: "ipsw_inputs.centauri_files",
+            path: ipswInputs.centauriFiles.first?.relativePath ?? "centauri_files"
+          )
+        }
+        for file in ipswInputs.centauriFiles {
+          let limit =
+            file.relativePath == expectedTicket
+            ? UInt64(CentauriFirmware.maximumTicketBytes)
+            : UInt64(CentauriFirmware.maximumBytes)
+          try record(file, expectedCategory: .ipswInput, maxFileBytes: limit)
+        }
+      }
+
+      if let touch = ipswInputs.touchscreenFirmware {
+        guard touch.relativePath == "ipsw_inputs/touchscreen/touch_asic_fw.im4p" else {
+          throw FirmwareAcquisitionManifestError.disallowedFileInSection(
+            section: "ipsw_inputs.touchscreen_firmware",
+            path: touch.relativePath
+          )
+        }
+        try record(
+          touch,
+          expectedCategory: .ipswInput,
+          maxFileBytes: 64 << 20
+        )
       }
 
       // 5. installedSystemWiFi
@@ -1191,6 +1649,225 @@
           expectedCategory: .installedSystemWiFi,
           maxFileBytes: Self.maxPeripheralFileBytes
         )
+      }
+
+      // 6. Wi-Fi alias metadata validation (confined relative links, zero symlinks on disk).
+      let recoveryWiFiSubpaths = Set(
+        recoveryInputs.wifiFiles.compactMap { file -> String? in
+          let prefix = "recovery_inputs/wifi/"
+          guard file.relativePath.hasPrefix(prefix) else { return nil }
+          return String(file.relativePath.dropFirst(prefix.count))
+        }
+      )
+      try Self.validateWiFiAliases(
+        recoveryInputs.wifiAliases,
+        section: "recovery_inputs.wifi_aliases",
+        regularSubpaths: recoveryWiFiSubpaths,
+        limit: limits.maxWiFiAliasCount
+      )
+
+      let systemWiFiSubpaths = Set(
+        installedSystemWiFi.files.compactMap { file -> String? in
+          let prefix = "installed_system_wifi/"
+          guard file.relativePath.hasPrefix(prefix) else { return nil }
+          return String(file.relativePath.dropFirst(prefix.count))
+        }
+      )
+      try Self.validateWiFiAliases(
+        installedSystemWiFi.wifiAliases,
+        section: "installed_system_wifi.wifi_aliases",
+        regularSubpaths: systemWiFiSubpaths,
+        limit: limits.maxWiFiAliasCount
+      )
+    }
+
+    static func validateWiFiAliases(
+      _ aliases: [String: String],
+      section: String,
+      regularSubpaths: Set<String>,
+      limit: Int
+    ) throws {
+      guard aliases.count <= limit else {
+        throw FirmwareAcquisitionManifestError.wifiAliasCountExceeded(
+          section: section,
+          count: aliases.count,
+          limit: limit
+        )
+      }
+      guard !aliases.isEmpty else { return }
+
+      var seenLowerRegular = Set<String>()
+      for sub in regularSubpaths {
+        seenLowerRegular.insert(sub.lowercased().decomposedStringWithCanonicalMapping)
+      }
+      var seenLowerAliases = Set<String>()
+
+      func hasControlOrBackslash(_ value: String) -> Bool {
+        value.unicodeScalars.contains { $0.value < 32 || $0.value == 127 || $0 == "\\" }
+      }
+
+      for alias in aliases.keys.sorted() {
+        let target = aliases[alias] ?? ""
+        guard !alias.isEmpty,
+          alias.utf8.count <= 1_024,
+          !alias.hasPrefix("/"),
+          !alias.hasSuffix("/"),
+          !alias.contains("//"),
+          !hasControlOrBackslash(alias)
+        else {
+          throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+            section: section,
+            alias: alias,
+            target: target,
+            detail: "invalid alias path syntax"
+          )
+        }
+        let aliasParts = alias.split(separator: "/", omittingEmptySubsequences: false).map(
+          String.init)
+        guard
+          aliasParts.allSatisfy({
+            !$0.isEmpty && $0.utf8.count <= 255 && $0 != "." && $0 != ".." && !$0.hasPrefix(".")
+          })
+        else {
+          throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+            section: section,
+            alias: alias,
+            target: target,
+            detail: "unsafe alias path component"
+          )
+        }
+        guard !isForbiddenKeyPath(alias), isAllowlistedWiFiRelativePath(alias) else {
+          throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+            section: section,
+            alias: alias,
+            target: target,
+            detail: "alias path is not allowlisted"
+          )
+        }
+
+        let lowerAlias = alias.lowercased().decomposedStringWithCanonicalMapping
+        if regularSubpaths.contains(alias) || seenLowerRegular.contains(lowerAlias) {
+          throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+            section: section,
+            alias: alias,
+            target: target,
+            detail: "alias collides with regular Wi-Fi file"
+          )
+        }
+        if !seenLowerAliases.insert(lowerAlias).inserted {
+          throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+            section: section,
+            alias: alias,
+            target: target,
+            detail: "duplicate case-folded alias path"
+          )
+        }
+
+        guard !target.isEmpty,
+          target.utf8.count <= 1_024,
+          !target.hasPrefix("/"),
+          !target.hasSuffix("/"),
+          !target.contains("//"),
+          !hasControlOrBackslash(target),
+          !isForbiddenKeyPath(target)
+        else {
+          throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+            section: section,
+            alias: alias,
+            target: target,
+            detail: "invalid target path syntax"
+          )
+        }
+        let targetParts = target.split(separator: "/", omittingEmptySubsequences: false).map(
+          String.init)
+        guard targetParts.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 255 }) else {
+          throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+            section: section,
+            alias: alias,
+            target: target,
+            detail: "unsafe target path component"
+          )
+        }
+        var stack = Array(aliasParts.dropLast())
+        for comp in targetParts {
+          if comp == "." { continue }
+          if comp == ".." {
+            guard !stack.isEmpty else {
+              throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+                section: section,
+                alias: alias,
+                target: target,
+                detail: "target escapes Wi-Fi root"
+              )
+            }
+            stack.removeLast()
+          } else {
+            stack.append(comp)
+          }
+        }
+        guard !stack.isEmpty, !isForbiddenKeyPath(stack.joined(separator: "/")) else {
+          throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+            section: section,
+            alias: alias,
+            target: target,
+            detail: "target resolves to Wi-Fi root or forbidden key path"
+          )
+        }
+      }
+
+      let maxHops = 16
+      for start in aliases.keys.sorted() {
+        var current = start
+        var visited = Set<String>()
+        var hops = 0
+        while true {
+          guard visited.insert(current).inserted else {
+            throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+              section: section,
+              alias: start,
+              target: aliases[start] ?? "",
+              detail: "alias cycle detected"
+            )
+          }
+          guard let nextTarget = aliases[current] else {
+            break
+          }
+          hops += 1
+          guard hops <= maxHops else {
+            throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+              section: section,
+              alias: start,
+              target: aliases[start] ?? "",
+              detail: "alias hop limit (\(maxHops)) exceeded"
+            )
+          }
+          var stack = current.split(separator: "/").dropLast().map(String.init)
+          for comp in nextTarget.split(separator: "/", omittingEmptySubsequences: false) {
+            if comp.isEmpty || comp == "." { continue }
+            if comp == ".." {
+              guard !stack.isEmpty else {
+                throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+                  section: section,
+                  alias: start,
+                  target: nextTarget,
+                  detail: "alias chain escapes Wi-Fi root"
+                )
+              }
+              stack.removeLast()
+            } else {
+              stack.append(String(comp))
+            }
+          }
+          guard !stack.isEmpty else {
+            throw FirmwareAcquisitionManifestError.invalidWiFiAlias(
+              section: section,
+              alias: start,
+              target: nextTarget,
+              detail: "alias chain resolves to Wi-Fi root"
+            )
+          }
+          current = stack.joined(separator: "/")
+        }
       }
     }
 
@@ -1667,6 +2344,70 @@
         return false
       }
       return true
+    }
+
+    public var hasWave2SwiftOnlySections: Bool {
+      !ipswInputs.audioTuningFiles.isEmpty
+        || !ipswInputs.displayCalibrationFiles.isEmpty
+        || ipswInputs.displayVendorCalibration != nil
+        || ipswInputs.ispANEFile != nil
+        || !ipswInputs.centauriFiles.isEmpty
+        || ipswInputs.touchscreenFirmware != nil
+        || iscFactory.bwclRecord != nil
+        || iscFactory.adclRecord != nil
+        || iscFactory.dcfgRecord != nil
+        || iscFactory.gpcdRecord != nil
+    }
+
+    public static func isAllowlistedWave2FactoryName(_ name: String, prefix: String) -> Bool {
+      guard name.hasPrefix(prefix),
+        !name.hasSuffix("-current"),
+        !name.hasPrefix("."),
+        name.count > prefix.count,
+        name.count <= 128,
+        !isForbiddenKeyPath(name)
+      else {
+        return false
+      }
+      return isSafeFilenameCharacters(name)
+    }
+
+    public static func isAllowlistedDisplayCalibrationRelativePath(_ relativePath: String) -> Bool {
+      let prefix = "ipsw_inputs/display_calibration/"
+      guard relativePath.hasPrefix(prefix),
+        (try? validateRelativeBundlePath(
+          relativePath,
+          requiredPrefix: FirmwareCaptureCategory.ipswInput.directoryPrefix
+        )) != nil,
+        !isForbiddenKeyPath(relativePath)
+      else {
+        return false
+      }
+      let subpath = String(relativePath.dropFirst(prefix.count))
+      return NativeDisplayCalibrationInputs.isAllowedFileName(subpath)
+    }
+
+    public static func isAllowlistedCentauriRelativePath(
+      _ relativePath: String,
+      deviceClass: String
+    ) -> Bool {
+      relativePath == "ipsw_inputs/centauri/ftab.bin"
+        || relativePath == "ipsw_inputs/centauri/centauri.\(deviceClass).im4m"
+    }
+
+    public static func isAllowlistedAudioTuningRelativePath(_ relativePath: String) -> Bool {
+      let prefix = "ipsw_inputs/audio_tuning/"
+      guard relativePath.hasPrefix(prefix),
+        (try? validateRelativeBundlePath(
+          relativePath,
+          requiredPrefix: FirmwareCaptureCategory.ipswInput.directoryPrefix
+        )) != nil,
+        !isForbiddenKeyPath(relativePath)
+      else {
+        return false
+      }
+      let subpath = String(relativePath.dropFirst(prefix.count))
+      return NativeAudioTuningInputs.admittedBundlePath(subpath)
     }
 
     public static func isLowercaseSHA256Hex(_ value: String) -> Bool {

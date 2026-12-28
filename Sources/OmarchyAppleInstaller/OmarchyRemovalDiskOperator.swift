@@ -40,6 +40,8 @@
     var installJournals: URL?
     var readInterruptedInstalls: @Sendable (URL) -> [RemovalInterruptedInstall] =
       Self.interruptedInstalls(in:)
+    var readCompletedInstallReceipts: @Sendable (URL) -> [RemovalCompletedInstallReceipt] =
+      Self.completedInstallReceipts(in:)
     var readInterruptedStubInstalls: @Sendable (URL) -> RemovalInterruptedStubScan =
       Self.interruptedStubInstalls(in:)
     var safetyProbe: (any RemovalHostSafetyProbing)?
@@ -173,6 +175,104 @@
         }
         return RemovalInterruptedInstall.parse(
           transcript: transcript, target: target, receipt: receipt)
+      }
+    }
+
+    /// Every root-owned completed Stage 1 journal there from an affected #317..#357
+    /// engine build whose EFI log omitted `New partition:` records. Files and the
+    /// enclosing directory must be private (`0o700` / `0o600`), unlinked (`nlink == 1`),
+    /// and non-symlinked. If any other journal or leftover companion evidence/receipt
+    /// in the directory (even without its `.jsonl` or with missing/corrupt target
+    /// evidence) also records the same startup-container UUID in
+    /// `.apfs-target-prepared.evidence` or `.partitions.receipt`, that startup
+    /// container is treated as ambiguous and omitted.
+    static func completedInstallReceipts(in directory: URL) -> [RemovalCompletedInstallReceipt] {
+      completedInstallReceipts(in: directory, owner: 0)
+    }
+
+    static func completedInstallReceipts(in directory: URL, owner: uid_t)
+      -> [RemovalCompletedInstallReceipt]
+    {
+      guard
+        case .opened(let folder, let names, let allEntries) = openJournalDirectory(
+          directory, owner: owner)
+      else { return [] }
+      defer { close(folder) }
+      var dirStatus = stat()
+      guard fstat(folder, &dirStatus) == 0, (dirStatus.st_mode & 0o7777) == 0o700 else {
+        return []
+      }
+      var parsed = [(name: String, receipt: RemovalCompletedInstallReceipt)]()
+      var acceptedFileIdentities = Set<FileIdentity>()
+      for name in names {
+        let targetRead = readWithIdentity(
+          name + ".apfs-target-prepared.evidence", in: folder, owner: owner, limit: 65536,
+          privateOnly: true)
+        let receiptRead = readWithIdentity(
+          name + ".partitions.receipt", in: folder, owner: owner, limit: 65536, privateOnly: true)
+        guard
+          case .read(let transcript) = read(
+            name, in: folder, owner: owner, limit: 4 << 20, privateOnly: true),
+          case .read(let target) = targetRead.file,
+          case .read(let installed) = read(
+            name + ".stub-and-esp-installed.evidence", in: folder, owner: owner, limit: 262_144,
+            privateOnly: true),
+          case .read(let handoff) = read(
+            name + ".recovery-handoff-prepared.evidence", in: folder, owner: owner, limit: 65536,
+            privateOnly: true),
+          case .read(let receipt) = receiptRead.file,
+          let completed = RemovalCompletedInstallReceipt.parse(
+            transcript: transcript, target: target, installed: installed, handoff: handoff,
+            receipt: receipt)
+        else {
+          continue
+        }
+        if let targetIdentity = targetRead.identity {
+          acceptedFileIdentities.insert(targetIdentity)
+        }
+        if let receiptIdentity = receiptRead.identity {
+          acceptedFileIdentities.insert(receiptIdentity)
+        }
+        parsed.append((name, completed))
+      }
+
+      var conflictingStubUUIDs = Set<String>()
+      let targetSuffix = ".apfs-target-prepared.evidence"
+      let receiptSuffix = ".partitions.receipt"
+      for entry in allEntries {
+        let lower = entry.lowercased()
+        if lower.hasSuffix(targetSuffix) {
+          let inspected = readWithIdentity(
+            entry, in: folder, owner: owner, limit: 65536, privateOnly: false)
+          if let identity = inspected.identity, acceptedFileIdentities.contains(identity) {
+            continue
+          }
+          if case .read(let data) = inspected.file,
+            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let rawUUID = obj["uuid"] as? String,
+            let uuid = UUID(uuidString: rawUUID)
+          {
+            conflictingStubUUIDs.insert(uuid.uuidString)
+          }
+        } else if lower.hasSuffix(receiptSuffix) {
+          let inspected = readWithIdentity(
+            entry, in: folder, owner: owner, limit: 65536, privateOnly: false)
+          if let identity = inspected.identity, acceptedFileIdentities.contains(identity) {
+            continue
+          }
+          if case .read(let data) = inspected.file,
+            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let partitions = obj["partitions"] as? [Any],
+            let firstPartition = partitions.first as? [String: Any],
+            let rawUUID = firstPartition["uuid"] as? String,
+            let uuid = UUID(uuidString: rawUUID)
+          {
+            conflictingStubUUIDs.insert(uuid.uuidString)
+          }
+        }
+      }
+      return parsed.compactMap { entry in
+        conflictingStubUUIDs.contains(entry.receipt.stubUUID) ? nil : entry.receipt
       }
     }
 
@@ -312,24 +412,37 @@
       }
     }
 
+    private struct FileIdentity: Hashable {
+      let device: dev_t
+      let inode: ino_t
+    }
+
     enum ProtectedFile {
       case read(Data)
       case absent, unsuitable
     }
 
-    private static func read(_ name: String, in folder: Int32, owner: uid_t, limit: Int)
-      -> ProtectedFile
-    {
+    private static func read(
+      _ name: String, in folder: Int32, owner: uid_t, limit: Int, privateOnly: Bool = false
+    ) -> ProtectedFile {
+      readWithIdentity(name, in: folder, owner: owner, limit: limit, privateOnly: privateOnly).file
+    }
+
+    private static func readWithIdentity(
+      _ name: String, in folder: Int32, owner: uid_t, limit: Int, privateOnly: Bool = false
+    ) -> (file: ProtectedFile, identity: FileIdentity?) {
       let fd = openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-      guard fd >= 0 else { return errno == ENOENT ? .absent : .unsuitable }
+      guard fd >= 0 else { return (errno == ENOENT ? .absent : .unsuitable, nil) }
       let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
       var status = stat()
       guard fstat(fd, &status) == 0, status.st_mode & S_IFMT == S_IFREG,
-        status.st_uid == owner, status.st_mode & 0o022 == 0,
+        status.st_uid == owner,
+        privateOnly ? (status.st_mode & 0o7777) == 0o600 : (status.st_mode & 0o022) == 0,
+        !privateOnly || status.st_nlink == 1,
         status.st_size > 0, status.st_size <= limit,
         let bytes = try? handle.read(upToCount: limit + 1), bytes.count == Int(status.st_size)
-      else { return .unsuitable }
-      return .read(bytes)
+      else { return (.unsuitable, nil) }
+      return (.read(bytes), FileIdentity(device: status.st_dev, inode: status.st_ino))
     }
 
     func snapshot() throws -> RemovalSnapshot {
@@ -435,13 +548,38 @@
       return result
     }
 
+    private static func installDataStage1Path(installConfig: Data?) -> [String]? {
+      guard let installConfig,
+        let object = try? JSONSerialization.jsonObject(with: installConfig) as? [String: Any]
+      else {
+        return nil
+      }
+      let mode: RecoveryBootMode
+      if let value = object["bootMode"] {
+        guard let raw = value as? String, let parsed = RecoveryBootMode(rawValue: raw) else {
+          return nil
+        }
+        mode = parsed
+      } else {
+        mode = .raw
+      }
+      return ["Aurora", "Recovery", "InstallData", "AuraPayloads"]
+        + mode.stage1PayloadRelativePath.split(separator: "/").map(String.init)
+    }
+
     func evidence(for installation: RemovalInstallation, disk: String) throws -> RemovalEvidence {
       let esp = try withEFIPartition(installation.esp.identifier, uuid: installation.esp.uuid) {
         info in
         try string(info, "ParentWholeDisk") == disk && info["Content"] as? String == "EFI"
       } read: { tree in
-        (
-          try tree.read(["m1n1", "boot.bin"], limit: 64 << 20),
+        let espBootObject: Data?
+        if let standard = try tree.read(["m1n1", "boot.bin"], limit: 64 << 20) {
+          espBootObject = standard
+        } else {
+          espBootObject = try tree.read(["m1n1", "boot-ctxr.bin"], limit: 64 << 20)
+        }
+        return (
+          espBootObject,
           try tree.read(["asahi", "stub_info.json"], limit: 1 << 20),
           try tree.read(["asahi", "installer.log"], limit: 32 << 20),
           // Optional provenance marker: an unreadable, oversized, or wrong-type
@@ -481,10 +619,23 @@
           (try? tree.read(
             [InstallerProductIdentity.recoveryAppBundleName, "Contents", "Info.plist"],
             limit: 64 << 10)) ?? nil
+        let stubBootObject: Data?
+        if let legacyBootObject = try tree.read(
+          ["Finish Installation.app", "Contents", "Resources", "boot.bin"],
+          limit: RecoveryBootMode.maxStage1PayloadBytes)
+        {
+          stubBootObject = legacyBootObject
+        } else if externalDataExists,
+          let stage1Path = Self.installDataStage1Path(installConfig: installConfig)
+        {
+          stubBootObject = try tree.read(
+            stage1Path, limit: RecoveryBootMode.maxStage1PayloadBytes)
+        } else {
+          stubBootObject = nil
+        }
         return (
           try tree.exists("Library"),
-          try tree.read(
-            ["Finish Installation.app", "Contents", "Resources", "boot.bin"], limit: 64 << 20),
+          stubBootObject,
           installConfig,
           recoveryPlist
         )
@@ -494,6 +645,7 @@
           espBootObject: esp.0, stubInfo: esp.1, installerLog: esp.2, stubHasLibrary: stub.0,
           stubBootObject: stub.1,
           interruptedInstalls: installJournals.map(readInterruptedInstalls) ?? [],
+          completedInstallReceipts: installJournals.map(readCompletedInstallReceipts) ?? [],
           espOmarchyInstallConf: esp.3, stubInstallConfig: stub.2,
           stubRecoveryAppInfoPlist: stub.3))
     }
