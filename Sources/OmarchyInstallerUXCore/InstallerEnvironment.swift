@@ -781,8 +781,8 @@
       encryptLinuxDisk: Bool,
       journal: @escaping @Sendable (Data) -> Void
     ) async throws -> CompletionDisplay
-    /// The verified Try export the next plan and install bring along, or nil.
-    func useTryExportForInstall(_ exportID: String?)
+    /// Keep a failed selection visible in the plan without offering to stage it.
+    func useTryExportForInstall(_ exportID: String?, verified: Bool)
 
     /// Executes the approved plan while delivering incrementally parsed journal
     /// snapshots so the environment and `InstallerSession` share a single parse
@@ -859,7 +859,7 @@
       throw AccountSetupFailure("Recovery account setup is unavailable in this environment.")
     }
     public func openStartupDisk() -> Bool { false }
-    public func useTryExportForInstall(_ exportID: String?) {}
+    public func useTryExportForInstall(_ exportID: String?, verified: Bool) {}
     public var isSimulation: Bool { false }
     public var simulatedShrinkDisplay: SimulatedShrinkDisplay? { nil }
     public func requestShutdown() -> Bool { false }

@@ -124,7 +124,7 @@
     private var approved = false
     private var attempts = 0
     private var cancelled = false
-    private var tryExportForInstall: String?
+    private var tryExportForInstall: (id: String, verified: Bool)?
     private var prefetchGeneration = UUID()
     private var prefetchTask: Task<Void, Never>?
     private var currentPrefetchState: PayloadPrefetchState
@@ -153,10 +153,10 @@
 
     public var isSimulation: Bool { true }
     private var tryExportPlan: TryExportPlan? {
-      lock.withLock { tryExportForInstall } == nil ? nil : .comesAlong
+      lock.withLock { tryExportForInstall?.verified }.map { $0 ? .comesAlong : .notVerified }
     }
-    public func useTryExportForInstall(_ exportID: String?) {
-      lock.withLock { tryExportForInstall = exportID }
+    public func useTryExportForInstall(_ exportID: String?, verified: Bool) {
+      lock.withLock { tryExportForInstall = exportID.map { ($0, verified) } }
     }
 
     public var payloadPrefetchRequired: Bool { simulatesBackgroundDownload }
@@ -623,8 +623,8 @@
     }
 
     private func completion() -> CompletionDisplay {
-      let tryExport = lock.withLock { tryExportForInstall }.map {
-        PlainLanguage.tryExportStaging(.staged(exportID: $0))
+      let tryExport = lock.withLock { tryExportForInstall }.flatMap { selection in
+        selection.verified ? PlainLanguage.tryExportStaging(.staged(exportID: selection.id)) : nil
       }
       let next: InstallerNextAction =
         switch scenario {

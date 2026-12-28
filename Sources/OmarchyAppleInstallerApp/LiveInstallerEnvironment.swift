@@ -24,7 +24,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   private var planApproval: CandidateBoundPlanApproval?
   private var reusableAssets: PreparedInstallerAssets?
   private var releaseConfiguration: InstallerReleaseConfiguration?
-  private var tryExportForInstall: String?
+  private var tryExportForInstall: (id: String, verified: Bool)?
   /// The export the prepared plan has room for.
   private var plannedTryExport: TryOmarchyExport?
   /// Set once the helper staged it for the prepared plan.
@@ -327,8 +327,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
   func cancelTryOmarchyExportCheck() { tryExportShelf.cancelVerification() }
 
-  func useTryExportForInstall(_ exportID: String?) {
-    lock.withLock { tryExportForInstall = exportID }
+  func useTryExportForInstall(_ exportID: String?, verified: Bool) {
+    lock.withLock { tryExportForInstall = exportID.map { ($0, verified) } }
   }
 
   /// Every channel's catalog, checked side by side for this Mac. A channel
@@ -635,10 +635,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       }
       throw error
     }
-    let chosenID = lock.withLock { tryExportForInstall }
+    let selection = lock.withLock { tryExportForInstall }
     let chosenExport: TryOmarchyExport? =
-      if let chosenID {
-        await tryExportShelf.verifiedExport(id: chosenID)
+      if let selection, selection.verified {
+        await tryExportShelf.verifiedExport(id: selection.id)
       } else {
         nil
       }
@@ -656,7 +656,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
     var tryExportPlan: TryExportPlan? = nil
     let recommendation: InstallerAllocationRecommendation
-    if chosenID != nil, chosenExport == nil {
+    if selection != nil, chosenExport == nil {
       recommendation = try recommend(additionalMinimumBytes: 0)
       tryExportPlan = .notVerified
     } else if chosenExport != nil,

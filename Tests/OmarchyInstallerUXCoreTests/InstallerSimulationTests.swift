@@ -124,7 +124,7 @@
       XCTAssertEqual(transcript.completion, .awaitingRecovery)
     }
 
-    func testTryExportScenarioOffersOneIntactAndOneTamperedExport() async {
+    func testTryExportScenarioOffersOneIntactAndOneTamperedExport() async throws {
       let environment = InstallerSimulationEnvironment(scenario: .tryExport, delay: .zero)
       let session = InstallerSession(environment: environment)
       await session.inspect()
@@ -136,6 +136,19 @@
       await session.chooseTryExport(exports[1].id)
       XCTAssertEqual(
         session.tryExportCheck, .failed(PlainLanguage.tryExportFailure(.digestMismatch)))
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      guard case .planReview(let plan, _) = session.phase else { return XCTFail("Expected plan") }
+      XCTAssertEqual(plan.tryExport, .notVerified)
+      session.setAcknowledged(true)
+      session.approve()
+      session.presentInstallCredentials()
+      await session.submit(
+        try MachineOwnerAuthorization(username: "simulation", password: Data("test".utf8)))
+      guard case .awaitingRecovery(let handoff) = session.phase else {
+        return XCTFail("Expected Recovery handoff")
+      }
+      XCTAssertNil(handoff.tryExport)
 
       let other = InstallerSimulationEnvironment(scenario: .success, delay: .zero)
       let plain = InstallerSession(environment: other)
