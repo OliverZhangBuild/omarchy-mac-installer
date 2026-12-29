@@ -420,10 +420,12 @@
 
     // MARK: Plan preparation
 
+    public var canContinueToPlan: Bool {
+      canChooseTryExport && (chosenTryExportID == nil || chosenTryExport != nil)
+    }
+
     public func continueToPlan() async {
-      guard case .welcome(let host) = phase else {
-        return
-      }
+      guard canContinueToPlan, case .welcome(let host) = phase else { return }
       await preparePlan(host: host)
     }
 

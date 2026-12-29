@@ -65,6 +65,47 @@
       XCTAssertEqual(environment.checkedTryExports, [Self.newer.id, Self.older.id])
     }
 
+    func testPlanningWaitsForTheChosenExportToPassVerification() async {
+      let environment = MockInstallerEnvironment()
+      let gate = OperationGate()
+      environment.tryExportAnswers = [.found([Self.newer], unusable: 0)]
+      environment.tryExportCheckGates = [gate]
+      let session = await welcomed(environment)
+      await session.refreshTryExports()
+
+      let check = Task { await session.chooseTryExport(Self.newer.id) }
+      await gate.waitUntilEntered()
+      XCTAssertFalse(session.canContinueToPlan)
+      await session.continueToPlan()
+      XCTAssertEqual(environment.prepareCount, 0)
+
+      await gate.release()
+      await check.value
+      XCTAssertTrue(session.canContinueToPlan)
+      await session.continueToPlan()
+      XCTAssertEqual(environment.prepareCount, 1)
+      XCTAssertEqual(session.chosenTryExport, Self.newer)
+    }
+
+    func testFailedExportBlocksPlanningUntilUnchecked() async {
+      let environment = MockInstallerEnvironment()
+      environment.tryExportAnswers = [.found([Self.newer], unusable: 0)]
+      environment.tryExportChecks = [Self.newer.id: .failed("tampered")]
+      let session = await welcomed(environment)
+      await session.refreshTryExports()
+      await session.chooseTryExport(Self.newer.id)
+
+      XCTAssertFalse(session.canContinueToPlan)
+      await session.continueToPlan()
+      XCTAssertEqual(environment.prepareCount, 0)
+
+      await session.chooseTryExport(nil)
+      XCTAssertTrue(session.canContinueToPlan)
+      await session.continueToPlan()
+      XCTAssertEqual(environment.prepareCount, 1)
+      XCTAssertNil(session.chosenTryExportID)
+    }
+
     func testIgnoresAnExportItDidNotFind() async {
       let environment = MockInstallerEnvironment()
       environment.tryExportAnswers = [.found([Self.newer], unusable: 0)]
