@@ -2,6 +2,11 @@
 
 set -euo pipefail
 
+if (( EUID == 0 )); then
+  echo "Run the portable tests as an unprivileged user." >&2
+  exit 1
+fi
+
 if (( BASH_VERSINFO[0] < 5 )); then
   echo "test/all requires Bash 5 or newer" >&2
   exit 1

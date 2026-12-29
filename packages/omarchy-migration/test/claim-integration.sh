@@ -29,7 +29,8 @@ chmod 0755 "$work"
 mnt=$work/mnt
 mapper=omarchy-migration-claim-$$
 loop=""
-node=""
+created_node=""
+user_created=false
 
 fail() {
   echo "claim-integration: $*" >&2
@@ -42,18 +43,20 @@ detach() {
     mountpoint -q "$target" 2>/dev/null && umount "$target"
   done
   [[ -e /dev/mapper/$mapper ]] && cryptsetup close "$mapper"
-  [[ -n $node ]] && rm -f "$node"
+  [[ -n $created_node ]] && rm -f "$created_node"
   if [[ -n $loop ]]; then
     partx -d "$loop" 2>/dev/null || true
     losetup -d "$loop"
   fi
-  loop="" node=""
+  loop="" created_node=""
   rm -f "$work/disk.img"
 }
 
 cleanup() {
   detach || true
-  userdel "$USER_NAME" 2>/dev/null || true
+  if [[ $user_created == true ]]; then
+    userdel "$USER_NAME"
+  fi
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -78,6 +81,7 @@ sha256() {
 prepare() {
   "$here/install" "$work/root"
   useradd -M -u "$USER_ID" -d "$mnt/home/$USER_NAME" -s /bin/bash "$USER_NAME"
+  user_created=true
   install -d -m 0700 -o "$USER_NAME" "$work/source"
   as_user "$work/root/usr/bin/omarchy-migration" fixture export --request "$here/test/fixtures/fixture-request.json" \
     --output-directory "$work/source/export" >"$work/export.log"
@@ -108,6 +112,7 @@ make_disk() {
     local number
     number=$(cat "/sys/block/${loop#/dev/}/$name/dev")
     mknod "$node" b "${number%%:*}" "${number##*:}"
+    created_node=$node
   fi
   partuuid=$(sfdisk --part-uuid "$loop" 2 | tr 'A-F' 'a-f')
   rm -rf "$work/by-partuuid"

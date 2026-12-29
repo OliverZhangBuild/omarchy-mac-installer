@@ -4,6 +4,11 @@
 # OMARCHY_TEST_AGE and OMARCHY_TEST_AGE_SHA256 (see docs/PROBE.md).
 set -euo pipefail
 
+if (( EUID == 0 )); then
+  echo "Run the portable tests as an unprivileged user." >&2
+  exit 1
+fi
+
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export PYTHONPATH="$here/lib" PYTHONDONTWRITEBYTECODE=1
 
@@ -20,18 +25,6 @@ for script in "$here/install" "$here"/bin/* "$here/test/all" "$here/test/claim-i
   bash -n "$script"
 done
 
-# The unit cases restore as an unprivileged owner. As root, only the first
-# boot's claim runs, against a real loop disk, LUKS2 and Btrfs.
-if [[ $(id -u) == 0 ]]; then
-  if [[ -e /dev/loop-control ]] && command -v cryptsetup mkfs.btrfs sfdisk partx >/dev/null; then
-    bash "$here/test/claim-integration.sh"
-  else
-    echo "omarchy-migration: claim integration needs loop devices, cryptsetup, btrfs-progs and util-linux; skipped"
-  fi
-  echo "omarchy-migration: unit cases need an unprivileged user; skipped as root"
-  exit 0
-fi
-
 python3 -W error::ResourceWarning -m unittest discover -s "$here/test" -t "$here/test" -p 'test_*.py'
 
 # The staged command must run from the staged root alone.
@@ -41,4 +34,4 @@ trap 'rm -rf "$staging"' EXIT
 env -u PYTHONPATH "$staging/root/usr/bin/omarchy-migration" validate \
   "$staging/root/usr/lib/omarchy-migration/omarchy_migration/policies/"*.json >/dev/null
 echo "omarchy-migration: staged command passed"
-echo "omarchy-migration: claim integration needs root and loop devices; skipped"
+echo "omarchy-migration: loop-disk integration runs separately in CI"
