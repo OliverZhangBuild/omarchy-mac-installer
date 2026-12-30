@@ -403,8 +403,8 @@ for job in $jobs; do
   if [[ $job == sign ]]; then
     grep -q '^    environment: macos-release$' <<<"$body" || fail "the sign job runs in the macos-release environment"
   else
-    ! grep -q 'secrets\.' <<<"$body" || fail "only the sign job reads secrets ($job does)"
-    ! grep -q 'environment:' <<<"$body" || fail "only the sign job uses an environment ($job does)"
+    ! grep -Eqi '(^|[^[:alnum:]_])secrets[[:space:]]*(\.|\[)' <<<"$body" || fail "only the sign job reads secrets ($job does)"
+    ! grep -Eq '^    ["'"'"']?environment["'"'"']?:' <<<"$body" || fail "only the sign job uses an environment ($job does)"
   fi
 done
 grep -q '^permissions: {}$' "$workflow" || fail "the workflow grants no permissions by default"
@@ -413,6 +413,19 @@ grep -q '^permissions: {}$' "$workflow" || fail "the workflow grants no permissi
 [[ -z $(job_of sign | grep 'uses: ' | grep -Ev 'actions/(checkout|download-artifact|upload-artifact)@') ]] ||
   fail "the sign job uses only GitHub's checkout and artifact actions"
 pass "only the sign job reads secrets, in macos-release, and it installs nothing"
+
+namespace_macos="    runs-on: \${{ github.repository_owner == 'omacom' && 'namespace-profile-macos-26-4x7' || 'macos-26' }}"
+for job in build sign-ad-hoc; do
+  body=$(job_of "$job")
+  grep -qxF "$namespace_macos" <<<"$body" ||
+    fail "$job runs on Namespace macOS in omacom with a macos-26 fallback on forks" "$(grep 'runs-on:' <<<"$body")"
+done
+for job in sign publish; do
+  body=$(job_of "$job")
+  grep -qxF "    runs-on: macos-26" <<<"$body" ||
+    fail "$job stays on GitHub-hosted macos-26" "$(grep 'runs-on:' <<<"$body")"
+done
+pass "build and sign-ad-hoc use Namespace macOS (with fork fallback) while sign and publish stay on GitHub-hosted macos-26"
 
 [[ $(job_of sign | grep -B3 'name: signed-dmg' | head -1) == "      - if: needs.plan.outputs.dry-run == 'false'" ]] ||
   fail "a notarized dmg leaves the sign job only for a release"
