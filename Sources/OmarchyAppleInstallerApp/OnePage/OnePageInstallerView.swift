@@ -450,7 +450,7 @@ struct OnePageInstallerView: View {
         footerLabel(PlainLanguage.trialInstall)
       }
       .omarchyPrimaryButton()
-      .disabled(session.isBusy)
+      .disabled(!session.canContinueToPlan)
       .keyboardShortcut(.defaultAction)
 
     case .existingInstallRefused:
