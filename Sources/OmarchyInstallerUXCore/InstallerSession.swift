@@ -89,8 +89,6 @@
     private var tryExportDiscoveryRequest = 0
     private var tryExportCheckRequest = 0
     public private(set) var tryExportOfferRequest: UUID?
-    /// The check under way, which a plan waits for.
-    private var tryExportCheckTask: Task<Void, Never>?
 
     /// An export is chosen on the first page, before any plan exists.
     public var canChooseTryExport: Bool {
@@ -170,16 +168,9 @@
       let request = tryExportCheckRequest
       chosenTryExportID = id
       tryExportCheck = .checking
-      let environment = environment
-      let task = Task { @MainActor [weak self] in
-        let check = await environment.verifyTryOmarchyExport(id: id)
-        guard let self, request == self.tryExportCheckRequest, self.chosenTryExportID == id else {
-          return
-        }
-        self.tryExportCheck = check
-      }
-      tryExportCheckTask = task
-      await task.value
+      let check = await environment.verifyTryOmarchyExport(id: id)
+      guard request == tryExportCheckRequest, chosenTryExportID == id else { return }
+      tryExportCheck = check
     }
 
     public var isSimulation: Bool { environment.isSimulation }
@@ -478,7 +469,6 @@
       defer { isBusy = false }
 
       do {
-        if tryExportCheck == .checking { await tryExportCheckTask?.value }
         environment.useTryExportForInstall(chosenTryExportID, verified: tryExportCheck == .verified)
         let outcome = try await environment.preparePlan(omarchyBytes: omarchyBytes) {
           [weak self] update in
